@@ -761,7 +761,7 @@ def _authored_action_cue(text, character_names):
     """Remove quoted speech while retaining authored physical action."""
     names = {name.strip().casefold() for name in character_names if name.strip()}
     rows = []
-    for raw in _without_tagged_dialogue(text).splitlines():
+    for raw in _without_structured_dialogue(text).splitlines():
         line = raw.strip()
         if not line or line[0] in "“‘\"'":
             continue
@@ -894,14 +894,14 @@ def _tagged_dialogue_spans(rows, voiceover_speaker=None):
             index = end
 
 
-def _without_tagged_dialogue(text):
+def _without_structured_dialogue(text):
     text = str(text or "")
-    if "<d>" not in text.casefold():
-        return text
     rows = text.splitlines()
-    spoken = {index for start, end, _ in _tagged_dialogue_spans(rows)
+    spoken = {index for start, end, _ in _script_speech_spans(rows)
               for index in range(start, end)}
-    return "\n".join(line for index, line in enumerate(rows) if index not in spoken).strip()
+    if spoken:
+        return "\n".join(line for index, line in enumerate(rows) if index not in spoken).strip()
+    return text
 
 
 def _speaker_marker(value):
@@ -953,9 +953,13 @@ _EDITORIAL_SPEAKER_LABEL = re.compile(
 )
 
 _VOICEOVER_CUE = (
-    r"(?:voice[\s-]*over|v\.?\s*o\.?|narration|narrator|"
+    r"(?:(?<![A-Za-z])(?:voice[\s-]*over|v\.?\s*o\.?|narration|narrator)(?![A-Za-z])|"
     r"旁白|画外音|畫外音|ナレーション|ボイスオーバー)"
 )
+_SCREENPLAY_FIELD = re.compile(
+    r"^(?:action|audio|camera|dialogue|edit|framing|music|sfx|sound(?: design)?|"
+    r"shots?|timing|transition|visuals?|voice id|动作|对白|声音|音效|画面|镜头|剪点|表演)$",
+    re.I)
 
 
 def editorial_speaker_label(value):
@@ -986,6 +990,38 @@ def _voiceover_cue_speaker(value, default=None):
     if suffixed:
         return True, suffixed.group("speaker").strip()
     return False, None
+
+
+def _plain_voiceover_spans(rows, voiceover_speaker=None):
+    """Read a standalone narration cue and its immediately following stanza."""
+    for start, raw in enumerate(rows):
+        marker = _speaker_marker(raw)
+        if not marker or _strip_script_markdown(marker[1]):
+            continue
+        is_voiceover, owner = _voiceover_cue_speaker(marker[0], voiceover_speaker)
+        if not is_voiceover:
+            continue
+        lines = []
+        for index in range(start + 1, len(rows)):
+            raw_line = rows[index].strip()
+            line = _strip_script_markdown(raw_line)
+            if (not line or raw_line.startswith(("#", ">", "```", "<", "---", "***", "___"))
+                    or _SOURCE_TIMECODE_ONLY.fullmatch(line)
+                    or (not lines and line[0] in _DIALOGUE_OPENERS)):
+                break
+            field = _speaker_marker(raw_line)
+            if field:
+                label, inline = field
+                candidate = _strip_script_markdown(inline)
+                if (raw_line.startswith(("**", "__")) or _SCREENPLAY_FIELD.fullmatch(label)
+                        or editorial_speaker_label(label) or _voiceover_cue_speaker(label)[0]
+                        or (candidate and candidate[0] in _DIALOGUE_OPENERS)):
+                    break
+            lines.append(_clean_dialogue_value(raw_line))
+        if lines:
+            yield start, start + 1 + len(lines), {
+                "speaker": owner, "text": "\n".join(lines), "voiceover": True,
+            }
 
 
 def default_voiceover_speaker(production):
@@ -1019,14 +1055,18 @@ def default_voiceover_speaker(production):
 
 
 def _dialogue_signal_count(text):
-    """Count strong cue+quote signals independently from the main parser."""
-    rows = [raw.strip() for raw in str(text or "").splitlines() if raw.strip()]
-    tagged = list(_tagged_dialogue_spans(rows))
-    covered = {index for start, end, _ in tagged for index in range(start, end)}
-    count, voiceover_pending = len(tagged), False
+    """Count strong authored speech signals even when an owner is ambiguous."""
+    rows = [raw.strip() for raw in str(text or "").splitlines()]
+    spans = list(_script_speech_spans(rows))
+    covered = {index for start, end, _ in spans for index in range(start, end)}
+    count, voiceover_pending = len(spans), False
+    next_nonempty = [i for i, raw in enumerate(rows) if raw]
+    following_rows = dict(zip(next_nonempty, next_nonempty[1:]))
     for index, raw in enumerate(rows):
         if index in covered:
             voiceover_pending = False
+            continue
+        if not raw:
             continue
         marker = _speaker_marker(raw)
         if not marker:
@@ -1052,25 +1092,35 @@ def _dialogue_signal_count(text):
         if candidate and candidate[0] in _DIALOGUE_OPENERS:
             count += 1
             continue
-        if index + 1 < len(rows):
-            candidate = _strip_script_markdown(rows[index + 1])
+        if index in following_rows:
+            candidate = _strip_script_markdown(rows[following_rows[index]])
             if candidate and candidate[0] in _DIALOGUE_OPENERS:
                 count += 1
     return count
 
 
+def _script_speech_spans(rows, voiceover_speaker=None):
+    tagged = list(_tagged_dialogue_spans(rows, voiceover_speaker))
+    occupied = {index for start, end, _ in tagged for index in range(start, end)}
+    yield from tagged
+    for start, end, cue in _plain_voiceover_spans(rows, voiceover_speaker):
+        if not any(index in occupied for index in range(start, end)):
+            yield start, end, cue
+
+
 def script_dialogue(text, voiceover_speaker=None):
-    """Extract quoted dialogue from plain text and common Markdown scripts."""
+    """Extract authored dialogue from plain text and common Markdown scripts."""
     result, pending, pending_voiceover = [], None, False
     rows = str(text or "").splitlines()
-    tagged = {start: (end, cue) for start, end, cue in _tagged_dialogue_spans(rows, voiceover_speaker)}
+    spans = {start: (end, cue) for start, end, cue in _script_speech_spans(rows, voiceover_speaker)}
     skip_until = 0
     for index, raw in enumerate(rows):
         if index < skip_until:
             continue
-        if index in tagged:
-            skip_until, cue = tagged[index]
-            result.append(cue)
+        if index in spans:
+            skip_until, cue = spans[index]
+            if cue["speaker"]:
+                result.append(cue)
             pending, pending_voiceover = None, False
             continue
         line = raw.strip()
@@ -1198,7 +1248,16 @@ _SOURCE_TIMECODE_ONLY = re.compile(
 
 def _source_blocks(text):
     """Return auditable source rows without separating a cue from its quote."""
-    rows = [row.strip() for row in str(text or "").splitlines() if row.strip()]
+    raw_rows = str(text or "").splitlines()
+    narrations = {start: end for start, end, _ in _plain_voiceover_spans(raw_rows)}
+    rows = []
+    index = 0
+    while index < len(raw_rows):
+        end = narrations.get(index, index + 1)
+        block = "\n".join(row.strip() for row in raw_rows[index:end])
+        if block:
+            rows.append(block)
+        index = end
     blocks, index = [], 0
     while index < len(rows):
         row = rows[index]
@@ -2750,7 +2809,7 @@ def production_render_override(production, segment, relevant_cards=None, roles=N
         still summons the unwanted body. Structured current-clip fields remain
         authoritative, so a neutral fallback is safer than partial rewriting.
         """
-        text = str(value or "").strip()
+        text = _without_structured_dialogue(value).strip()
         for name in blocked_names:
             if re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", text, re.IGNORECASE):
                 return fallback
@@ -6443,7 +6502,7 @@ class ProductionManager:
         relevant_cards = self._relevant_cards(production, segment)
         def clip_text(value):
             return canonicalise_character_mentions(
-                _without_tagged_dialogue(value), production, relevant_cards["characters"])
+                _without_structured_dialogue(value), production, relevant_cards["characters"])
 
         # Render exact selected-card names into the detached clip project. The
         # source episode and card library retain their authored language.
@@ -7922,7 +7981,19 @@ class ProductionManager:
 
 def planning_chunks(story, limit=4500, *, keep_tagged_dialogue=False):
     """Keep each structured answer small enough for local-model token limits."""
-    units = [x for x in re.split(r"(?<=\n)|(?<=[。！？!?；;])", story) if x.strip()]
+    split_prose = re.compile(r"(?<=\n)|(?<=[。！？!?；;])").split
+    rows = story.splitlines(keepends=True) if keep_tagged_dialogue else []
+    narrations = list(_plain_voiceover_spans(rows))
+    if narrations:
+        units, cursor = [], 0
+        for start, end, _ in narrations:
+            units.extend(split_prose("".join(rows[cursor:start])))
+            units.append("".join(rows[start:end]))
+            cursor = end
+        units.extend(split_prose("".join(rows[cursor:])))
+        units = [unit for unit in units if unit]
+    else:
+        units = [unit for unit in split_prose(story) if unit.strip()]
     if keep_tagged_dialogue:
         # Keep all words in one planner request if the speech would otherwise
         # cross a chunk boundary. Preserve existing splitting for other prose.

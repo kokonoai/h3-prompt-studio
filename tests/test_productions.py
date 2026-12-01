@@ -1968,6 +1968,54 @@ def test_colonless_bold_character_cue_preserves_quoted_dialogue_only():
     assert script_dialogue("**Sound** A short airy whoosh.") == []
 
 
+def test_standalone_narrator_cue_preserves_verse_in_manifest_and_render(tmp_path):
+    manager, source, _projects, _assets, _store_asset = _rig(tmp_path)
+    verse = "So it is when you give your love to someone:\nlove finds its way back to you from elsewhere."
+    screenplay = f"""## VOICE ID: NARRATOR_V1
+
+### 01 | 00:00–00:12 · The Bay
+
+The ripples pass the window reflection.
+
+**NARRATOR (V.O.):**
+{verse}
+Sound: Two soft ripples meet.
+"""
+    assert script_dialogue(screenplay, "Narrator") == [
+        {"speaker": "Narrator", "text": verse, "voiceover": True}]
+    manifest = source_manifest_for_text(screenplay, voiceover_speaker="Narrator")
+    spoken, = manifest["dialogue"]
+    assert spoken["text"] == verse and spoken["voiceover"]
+    assert any("Two soft ripples meet." in event["text"] for event in manifest["events"])
+
+    production = manager.create({"source_project": source, "brief": screenplay, "language": "en"})
+    locked, = locked_timed_dialogue(production)
+    assert not locked["dialogue_parse_failed"]
+    assert locked["dialogue"][0]["text"] == verse
+    planned = fallback_segments(screenplay, target_seconds=12, language="en", voiceover_speaker="Narrator")
+    production = manager.apply_plan(production["id"], planned, "fallback")
+    segment, = production["segments"]
+    assert production["coverage_report"]["status"] == "ok"
+    project = manager.materialise(production["id"], segment["id"])["project"]
+    assert verse.splitlines()[0] not in project["shots"][0]["action"]
+    compiled = compile_project(project)
+    assert compiled["valid"], compiled["issues"]
+    assert "Spoken-utterance count is exactly 1 utterance total" in compiled["prompt"]
+    for line in verse.splitlines():
+        assert compiled["prompt"].count(line) == 1
+
+    segment["dialogue"] = []
+    assert manager.save(production)["planner_warning"].startswith("Authored dialogue or narration is missing")
+
+
+def test_untimed_narrator_stanza_stays_together_at_planner_chunk_boundary():
+    voiceover = "**旁白：**\n*光落下来，*\n*水面亮了一下。*"
+    story = "A" * 1980 + "\n\n" + voiceover + "\n\nThe room darkens."
+    _, narration_chunk = storyboard_planning_chunks(story)
+    assert script_dialogue(narration_chunk, "Narrator") == [
+        {"speaker": "Narrator", "text": "光落下来，\n水面亮了一下。", "voiceover": True}]
+
+
 def test_tagged_screenplay_preserves_multiline_speech_and_source_ids():
     cue = "Narrator (S1) says in an off-screen voiceover: <d>[English] Look closely:\nlight still moves.</d>"
     expected = {"speaker": "Narrator (S1)", "text": "Look closely:\nlight still moves.", "voiceover": True}
@@ -2106,11 +2154,12 @@ def test_numeric_authored_shot_ranges_override_decimal_minute_target(tmp_path):
     assert saved["episode_minutes"] == 1.2
 
 
-def test_ambiguous_generic_voiceover_is_rejected_instead_of_becoming_silent(tmp_path):
+@pytest.mark.parametrize("voiceover", ["> I remember the station.", "I remember the station.\nIt still feels close."])
+def test_ambiguous_generic_voiceover_is_rejected_instead_of_becoming_silent(tmp_path, voiceover):
     manager, source, _projects, _assets, _store_asset = _rig(tmp_path)
-    screenplay = """0:00-0:10
+    screenplay = f"""0:00-0:10
 **Voice-over:**
-> I remember the station.
+{voiceover}
 """
     production = manager.create({
         "source_project": source, "brief": screenplay,
