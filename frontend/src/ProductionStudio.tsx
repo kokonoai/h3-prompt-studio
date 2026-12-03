@@ -229,6 +229,9 @@ export const timeoutRecoveryKind=(
 
 export type FullRunPreparationStep="cards"|"episodes"|"storyboard";
 const CONTINUITY_GUARD_ADVISORY="Continuity guard corrected temporal cast conflicts:";
+const AUTHORED_TIMING_REPLAN_WARNING="Saved storyboard does not match the authored shot timing.";
+const authoredTimingNeedsReplan=(value:Pick<Production,"planner_warning">|null|undefined)=>
+  !!value?.planner_warning?.startsWith(AUTHORED_TIMING_REPLAN_WARNING);
 export const fullRunPreparationComplete=(step:FullRunPreparationStep,value:Pick<Production,
   "card_plan_source_hash"|"card_planner_warning"|"planner_warning"|"episodes"|"segments">|null|undefined)=>{
   if(!value)return false;
@@ -1243,6 +1246,8 @@ export default function ProductionStudio({project,onOpenProject,onStudio}:{
   const automation=outputs?.automation;
   const automationActive=automation?.status==="running"||automation?.status==="retrying";
   const cardPlanningNeedsRetry=!!production?.card_planner_warning&&!production?.card_plan_source_hash;
+  const authoredTimingNeedsUpdate=authoredTimingNeedsReplan(production);
+  const updateTimedStoryboardLabel=t("按原时码更新分镜并继续","Replan with source timing & continue","原稿の時刻で再計画して続行","依原時碼更新分鏡並繼續");
   const needsEpisodeContinuation=useMemo(
     ()=>productionNeedsEpisodeContinuation(production,outputs),
     [production,outputs],
@@ -2056,14 +2061,26 @@ export default function ProductionStudio({project,onOpenProject,onStudio}:{
       pauseRequestedRef.current=state==="paused";
       setProduction(value);setDraft(value);
       const wasPaused=value.automation?.status==="paused";
-      if(state==="active"&&wasPaused){
+      const timingNeedsUpdate=authoredTimingNeedsReplan(value);
+      const storyboardNeedsUpdate=state==="active"&&(wasPaused||timingNeedsUpdate)&&!fullRunPreparationComplete("storyboard",value);
+      if(state==="active"&&wasPaused&&!storyboardNeedsUpdate){
         const resumed=await api("/productions/"+production.id+"/automation/start",{merge:true,review:false},undefined,"POST",{timeoutMs:30000}) as {production:Production;outputs:ProductionOutputs};
         setProduction(resumed.production);setDraft(resumed.production);setOutputs(resumed.outputs);
       }else if(state==="paused"){
         await refreshOutputs(production.id,true);
       }
       await refreshList();
-      setNotice(state==="paused"?queuePausedNotice():t(
+      setNotice(state==="paused"?queuePausedNotice():timingNeedsUpdate?t(
+        "已解除暂停。点击“按原时码更新分镜并继续”，重新对齐镜头和旁白。",
+        "The episode is unpaused. Select Replan with source timing & continue to realign the shots and narration.",
+        "一時停止を解除しました。「原稿の時刻で再計画して続行」でショットとナレーションの時刻を合わせ直します。",
+        "已解除暫停。點擊「依原時碼更新分鏡並繼續」，重新對齊鏡頭和旁白。"
+      ):storyboardNeedsUpdate?t(
+        "本集已解除暂停，分镜需要更新。请点“重新一键生成”更新分镜、提示词和视频。",
+        "The episode is unpaused and the storyboard needs updating. Choose Regenerate all to update the storyboard, prompts and videos.",
+        "一時停止を解除しました。絵コンテの更新が必要です。「全編を再生成」で絵コンテ、プロンプト、映像を更新してください。",
+        "本集已解除暫停，分鏡需要更新。請點「重新一鍵生成」更新分鏡、提示詞和影片。"
+      ):t(
         wasPaused
           ?"制作任务已恢复，后台会从缺失片段自动继续；已完成内容不会重做。"
           :"制作任务已恢复。已完成内容仍然保留；点“继续完成本集”即可只处理缺失部分。",
@@ -2319,11 +2336,16 @@ export default function ProductionStudio({project,onOpenProject,onStudio}:{
   };
   const generateEpisodeFilm=async(options:{full?:boolean;regenerateAll?:boolean}={})=>{
     const regenerateAll=!!options.regenerateAll;
-    const full=!!options.full||regenerateAll;
+    const full=!!options.full||regenerateAll||authoredTimingNeedsUpdate;
     if(busyRef.current||!production||(!full&&!production.segments.length))return;
     if(episodeDurationInvalid){setProductionPage("script");setError(episodeDurationError);return;}
     if(full&&!production.brief.trim()){setError(t("请先填写并保存故事原文 / 剧本。","Add and save the source story or screenplay first.","先に原作ストーリー／脚本を入力して保存してください。","請先填寫並儲存故事原文／劇本。"));return;}
-    const confirmation=regenerateAll?t(
+    const confirmation=authoredTimingNeedsUpdate?t(
+      "将按原稿时码重新规划本集分镜，对齐旁白，然后生成新版视频并自动合片。以前的提示词、视频和成片仍会保留。继续吗？",
+      "Replan the episode from the screenplay timecodes, align narration, render new takes and assemble a new cut. Existing prompts, takes and films are retained. Continue?",
+      "原稿の時刻からこの話を再計画し、ナレーションを合わせて新しいテイクを作成・結合します。以前のプロンプト・映像・完成版は保持します。続けますか？",
+      "將依原稿時碼重新規劃本集分鏡，對齊旁白，然後生成新版影片並自動合片。以前的提示詞、影片和成片仍會保留。繼續嗎？"
+    ):regenerateAll?t(
       "将按当前保存的剧本、分镜、角色卡和设置，重新生成本集全部提示词与全部视频，并自动合并新版成片。旧提示词、旧视频和旧成片都会保留；已手工编辑的分镜不会无故重规划。继续吗？",
       "Regenerate every prompt and video in this episode from the currently saved script, storyboard, cards and settings, then assemble a new cut automatically. Earlier prompts, takes and films remain available; manually edited storyboard clips are not replanned without cause. Continue?",
       "現在保存されている脚本・絵コンテ・人物カード・設定から、この話の全プロンプトと全映像を再生成し、新版を自動結合します。以前のプロンプト・映像・完成版は保持され、手動編集した絵コンテは理由なく再計画されません。続けますか？",
@@ -2558,15 +2580,23 @@ export default function ProductionStudio({project,onOpenProject,onStudio}:{
       <div className="production-full-runner-actions">
         <small>{t("仅处理当前集；自动环境关键帧遵循“设置”中的开关。","Current episode only; automatic environment keyframes follow the Settings toggle.","現在話のみ。背景キーフレームの自動生成は設定の切替に従います。","只處理目前集；自動環境關鍵影格依照「設定」中的開關。")}</small>
         <div className="production-full-runner-buttons"><button className="primary" disabled={production.task_state==="paused"||!!busy||automationActive||(outputs?.active_jobs||0)>0} onClick={()=>void generateEpisodeFilm({full:true})}>
-          {production.task_state==="paused"?<Pause size={18}/>:bulkAction==="full"||automationActive?<LoaderCircle className="spin" size={18}/>:cardPlanningNeedsRetry?<RefreshCw size={18}/>:needsEpisodeContinuation?<Play size={18}/>:<Sparkles size={18}/>}<span>{production.task_state==="paused"?t("本集已暂停","Episode paused","この話は一時停止中","本集已暫停"):automationActive?t("后台制作 "+(automation?.completed||0)+"/"+(automation?.total||production.segments.length),"Background production "+(automation?.completed||0)+"/"+(automation?.total||production.segments.length),"バックグラウンド制作 "+(automation?.completed||0)+"/"+(automation?.total||production.segments.length),"背景製作 "+(automation?.completed||0)+"/"+(automation?.total||production.segments.length)):bulkAction==="full"?(needsEpisodeContinuation?t("正在继续本集…","Resuming episode…","この話を再開中…","正在繼續本集…"):t("正在启动全流程…","Starting full run…","全工程を開始中…","正在啟動全流程…")):cardPlanningNeedsRetry?t("重试一键流程","Retry full pipeline","全工程を再試行","重試一鍵流程"):needsEpisodeContinuation?t("继续完成本集","Resume episode","この話を続行","繼續完成本集"):t("一键跑完全流程","Run full pipeline","全工程を一括実行","一鍵跑完全流程")}</span>
+          {production.task_state==="paused"?<Pause size={18}/>:bulkAction==="full"||automationActive?<LoaderCircle className="spin" size={18}/>:(cardPlanningNeedsRetry||authoredTimingNeedsUpdate)?<RefreshCw size={18}/>:needsEpisodeContinuation?<Play size={18}/>:<Sparkles size={18}/>}<span>{production.task_state==="paused"?t("本集已暂停","Episode paused","この話は一時停止中","本集已暫停"):automationActive?t("后台制作 "+(automation?.completed||0)+"/"+(automation?.total||production.segments.length),"Background production "+(automation?.completed||0)+"/"+(automation?.total||production.segments.length),"バックグラウンド制作 "+(automation?.completed||0)+"/"+(automation?.total||production.segments.length),"背景製作 "+(automation?.completed||0)+"/"+(automation?.total||production.segments.length)):bulkAction==="full"?(needsEpisodeContinuation?t("正在继续本集…","Resuming episode…","この話を再開中…","正在繼續本集…"):t("正在启动全流程…","Starting full run…","全工程を開始中…","正在啟動全流程…")):cardPlanningNeedsRetry?t("重试一键流程","Retry full pipeline","全工程を再試行","重試一鍵流程"):authoredTimingNeedsUpdate?updateTimedStoryboardLabel:needsEpisodeContinuation?t("继续完成本集","Resume episode","この話を続行","繼續完成本集"):t("一键跑完全流程","Run full pipeline","全工程を一括実行","一鍵跑完全流程")}</span>
         </button>{!!production.segments.length&&<button className="regenerate-all" disabled={production.task_state==="paused"||!!busy||automationActive||(outputs?.active_jobs||0)>0} onClick={()=>void generateEpisodeFilm({full:true,regenerateAll:true})}>
           {bulkAction==="regenerate-all"?<LoaderCircle className="spin" size={17}/>:<RefreshCw size={17}/>}<span>{bulkAction==="regenerate-all"?t("正在重新生成整集…","Regenerating episode…","全編を再生成中…","正在重新生成整集…"):t("重新一键生成","Regenerate all","全編を再生成","重新一鍵生成")}</span>
         </button>}<button className={production.task_state==="paused"?"task-toggle resume":"task-toggle pause"} disabled={taskStateBusy} onClick={()=>void setTaskState(production.task_state==="paused"?"active":"paused")}>
-          {production.task_state==="paused"?<Play size={17}/>:<Pause size={17}/>}<span>{taskStateBusy?t("正在停止任务…","Stopping task…","タスクを停止中…","正在停止任務…"):production.task_state==="paused"?t("恢复并继续","Resume and continue","再開して続行","恢復並繼續"):busy||automationActive?t("立即暂停任务","Pause task now","タスクを今すぐ一時停止","立即暫停任務"):t("暂停本集","Pause episode","この話を一時停止","暫停本集")}</span>
+          {production.task_state==="paused"?<Play size={17}/>:<Pause size={17}/>}<span>{taskStateBusy?t("正在停止任务…","Stopping task…","タスクを停止中…","正在停止任務…"):production.task_state==="paused"?(authoredTimingNeedsUpdate?t("解除暂停","Unpause episode","一時停止を解除","解除暫停"):t("恢复并继续","Resume and continue","再開して続行","恢復並繼續")):busy||automationActive?t("立即暂停任务","Pause task now","タスクを今すぐ一時停止","立即暫停任務"):t("暂停本集","Pause episode","この話を一時停止","暫停本集")}</span>
         </button></div>
       </div>
     </section>}
     {cardPlanningNeedsRetry&&!bulkAction&&!automationActive&&!error&&!notice&&<div className="production-alert error"><strong>{t("一键流程尚未启动：文字卡规划需要重试。","The full run has not started: text-card planning must be retried.","全工程はまだ開始されていません。文章カード計画を再試行してください。","一鍵流程尚未啟動：文字卡規劃需要重試。")}</strong> {production.card_planner_warning}</div>}
+    {authoredTimingNeedsUpdate&&!bulkAction&&!automationActive&&!error&&!notice&&<div className="production-alert">
+      {t(
+        "现有分镜沿用了旧的拆分方式，镜头与旁白可能偏离原稿时码。按原时码更新分镜后即可继续生成。",
+        "The saved storyboard uses the previous split, which can shift shots and narration away from the screenplay timecodes. Replan with source timing to continue production.",
+        "保存済みの絵コンテは旧方式で分割されており、ショットやナレーションが原稿の時刻からずれる場合があります。原稿の時刻で再計画して制作を続けてください。",
+        "現有分鏡沿用了舊的拆分方式，鏡頭與旁白可能偏離原稿時碼。依原時碼更新分鏡後即可繼續生成。"
+      )}
+    </div>}
     {(error||(!automationActive&&notice))&&<div className={error?"production-alert error":"production-alert"}>{error||notice}</div>}
     {busy&&<div className="production-progress"><LoaderCircle className="spin" size={18}/><span>{busy}</span></div>}
     {automationActive&&automation&&automationSnapshot&&<section className={"production-automation-status stage-"+automation.stage}>
@@ -2796,7 +2826,7 @@ export default function ProductionStudio({project,onOpenProject,onStudio}:{
           {keyframeSuggestions.map(item=><div className="storyboard-keyframe-suggestion" key={item.segment_id}><div><strong>{t("第 "+item.index+" 段","Clip "+item.index,"クリップ "+item.index,"第 "+item.index+" 段")}</strong><small>{item.reason}</small><button className="icon" title={t("删除此建议","Remove suggestion","候補を削除","刪除此建議")} onClick={()=>setKeyframeSuggestions(rows=>rows.filter(row=>row.segment_id!==item.segment_id))}><X size={16}/></button></div><textarea rows={3} value={item.prompt} onChange={e=>setKeyframeSuggestions(rows=>rows.map(row=>row.segment_id===item.segment_id?{...row,prompt:e.target.value}:row))}/></div>)}
         </section>}
         {!!production.segments.length&&<div className={"storyboard-batch-bar card"+(legacyOnlyReady?" legacy-ready":"")}><div className="storyboard-batch-copy"><span className="eyebrow">{t("整集自动制作","EPISODE AUTOMATION","エピソード自動制作","整集自動製作")}</span><strong>{t("整集制作控制台","Episode production console","エピソード制作コンソール","整集製作控制台")}</strong><span>{legacyOnlyReady?t("旧版视频和成片均可继续使用；升级到新规则是可选操作，不会自动重做。","Legacy takes and the assembled film remain usable. Upgrading to the new rules is optional and never starts automatically.","旧版映像と完成版はそのまま使用できます。新ルールへの更新は任意で、自動再生成は始まりません。","舊版影片和成片都可繼續使用；升級到新規則是可選操作，不會自動重做。"):t("中断后可从缺失处续跑；“全部重做”才会建立新版本，旧提示词与视频仍然保留。","Interrupted runs resume from missing work. Only Rebuild all creates new versions; earlier prompts and video takes remain available.","中断後は不足分から再開できます。「すべて再作成」のみ新しい版を作り、以前のプロンプトと映像を保持します。","中斷後可從缺失處續跑；「全部重做」才會建立新版本，舊提示詞與影片仍然保留。")}</span><div className="storyboard-batch-progress"><span className={ready===production.segments.length?"complete":""}>{t("当前 H3 工程","Current H3 projects","現在のH3プロジェクト","目前 H3 專案")} <b>{ready}/{production.segments.length}</b></span>{legacyUpgradeCount>0&&<span className="legacy"><b>{legacyUpgradeCount}</b> {t("段旧版可用 · 可选升级","legacy clips usable · optional upgrade","件の旧版を使用可能・更新は任意","段舊版可用 · 可選升級")}</span>}{legacyReviewRunning&&<span className="legacy"><LoaderCircle className="spin" size={12}/>{t("旧视频后台质检中","Reviewing legacy takes","旧版映像を検査中","舊影片背景質檢中")}</span>}<span className={(outputs?.ready_count||0)===production.segments.length?"complete":""}>{t("视频","Videos","映像","影片")} <b>{outputs?.ready_count||0}/{production.segments.length}</b></span><span className={outputs?.final_ready?"complete":""}>{t("最终成片","Final film","最終映像","最終成片")} <b>{outputs?.final_ready?t("已完成","Ready","完成","已完成"):t("待合并","Pending","未結合","待合併")}</b></span></div></div>
-          <div className="storyboard-batch-main-actions"><button className="primary batch-all" disabled={production.task_state==="paused"||!!busy||automationActive||(outputs?.active_jobs||0)>0} onClick={()=>legacyOnlyReady?setProductionPage("output"):void generateEpisodeFilm()}>{automationActive?<LoaderCircle className="spin" size={18}/>:<Film size={18}/>} {automationActive?t("后台制作 "+(automation?.completed||0)+"/"+(automation?.total||production.segments.length),"Background production "+(automation?.completed||0)+"/"+(automation?.total||production.segments.length),"バックグラウンド制作 "+(automation?.completed||0)+"/"+(automation?.total||production.segments.length),"背景製作 "+(automation?.completed||0)+"/"+(automation?.total||production.segments.length)):bulkAction==="all"?t("正在启动本集…","Starting this episode…","この話を開始中…","正在啟動本集…"):legacyOnlyReady?t("查看旧版视频与成片","View legacy videos and film","旧版映像と完成版を見る","查看舊版影片與成片"):blockingStaleCount>0?t("更新并重做 "+blockingStaleCount+" 段","Update and remake "+blockingStaleCount+" clips",blockingStaleCount+" 件を更新して再制作","更新並重做 "+blockingStaleCount+" 段"):(outputs?.uncertain_jobs||0)>0?t("核对并继续本集","Check & resume episode","確認してこの話を続行","核對並繼續本集"):outputs?.final_ready?t("检查并补齐本集","Check episode","この話を確認","檢查並補齊本集"):(outputs?.ready_count||0)>=production.segments.length?t("合并本集成片","Assemble episode","この話を結合","合併本集成片"):(outputs?.ready_count||0)>0?t("继续完成本集 · 还差 "+Math.max(0,production.segments.length-(outputs?.ready_count||0))+" 段","Resume episode · "+Math.max(0,production.segments.length-(outputs?.ready_count||0))+" clips left","この話を続行・残り "+Math.max(0,production.segments.length-(outputs?.ready_count||0))+" 件","繼續完成本集 · 尚差 "+Math.max(0,production.segments.length-(outputs?.ready_count||0))+" 段"):t("一键完成本集","Complete this episode","この話を一括完成","一鍵完成本集")}</button>
+          <div className="storyboard-batch-main-actions"><button className="primary batch-all" disabled={production.task_state==="paused"||!!busy||automationActive||(outputs?.active_jobs||0)>0} onClick={()=>legacyOnlyReady&&!authoredTimingNeedsUpdate?setProductionPage("output"):void generateEpisodeFilm()}>{automationActive?<LoaderCircle className="spin" size={18}/>:<Film size={18}/>} {automationActive?t("后台制作 "+(automation?.completed||0)+"/"+(automation?.total||production.segments.length),"Background production "+(automation?.completed||0)+"/"+(automation?.total||production.segments.length),"バックグラウンド制作 "+(automation?.completed||0)+"/"+(automation?.total||production.segments.length),"背景製作 "+(automation?.completed||0)+"/"+(automation?.total||production.segments.length)):bulkAction==="all"?t("正在启动本集…","Starting this episode…","この話を開始中…","正在啟動本集…"):authoredTimingNeedsUpdate?updateTimedStoryboardLabel:legacyOnlyReady?t("查看旧版视频与成片","View legacy videos and film","旧版映像と完成版を見る","查看舊版影片與成片"):blockingStaleCount>0?t("更新并重做 "+blockingStaleCount+" 段","Update and remake "+blockingStaleCount+" clips",blockingStaleCount+" 件を更新して再制作","更新並重做 "+blockingStaleCount+" 段"):(outputs?.uncertain_jobs||0)>0?t("核对并继续本集","Check & resume episode","確認してこの話を続行","核對並繼續本集"):outputs?.final_ready?t("检查并补齐本集","Check episode","この話を確認","檢查並補齊本集"):(outputs?.ready_count||0)>=production.segments.length?t("合并本集成片","Assemble episode","この話を結合","合併本集成片"):(outputs?.ready_count||0)>0?t("继续完成本集 · 还差 "+Math.max(0,production.segments.length-(outputs?.ready_count||0))+" 段","Resume episode · "+Math.max(0,production.segments.length-(outputs?.ready_count||0))+" clips left","この話を続行・残り "+Math.max(0,production.segments.length-(outputs?.ready_count||0))+" 件","繼續完成本集 · 尚差 "+Math.max(0,production.segments.length-(outputs?.ready_count||0))+" 段"):t("一键完成本集","Complete this episode","この話を一括完成","一鍵完成本集")}</button>
             <button className={production.task_state==="paused"?"batch-task-toggle resume":"batch-task-toggle pause"} disabled={taskStateBusy} onClick={()=>void setTaskState(production.task_state==="paused"?"active":"paused")}>{production.task_state==="paused"?<Play size={17}/>:<Pause size={17}/>}<span>{taskStateBusy?t("正在保存…","Saving…","保存中…","正在儲存…"):production.task_state==="paused"?t("恢复任务","Resume task","タスクを再開","恢復任務"):busy?t("暂停后台队列","Pause background queue","バックグラウンドキューを一時停止","暫停背景佇列"):t("暂停本集","Pause episode","この話を一時停止","暫停本集")}</span></button></div>
           <div className="storyboard-batch-actions">
             <div className="batch-action-group batch-action-primary"><span>{t("补齐缺失","Fill missing","不足分を補完","補齊缺失")}</span><div>

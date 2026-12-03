@@ -11,6 +11,8 @@ import threading
 import time
 import uuid
 
+from .productions import AUTHORED_TIMING_REPLAN_WARNING
+
 
 ACTIVE_STATUSES = frozenset({"running", "retrying"})
 RUNNING_VIDEO_STATUSES = frozenset({"preparing", "queued", "running"})
@@ -186,6 +188,9 @@ class ProductionAutomationManager:
             raise ValueError("This production is paused. Resume it before starting the background run.")
         if not production.get("segments"):
             raise ValueError("Create the current episode storyboard before starting the background run.")
+        warning = production.get("planner_warning") or ""
+        if warning.startswith(AUTHORED_TIMING_REPLAN_WARNING):
+            raise ValueError(warning)
         with self.lock:
             if self._worker_alive(production_id):
                 return self.get_production(production_id).get("automation", {})
@@ -664,6 +669,9 @@ class ProductionAutomationManager:
                 if self._pause_if_requested(production_id):
                     return
                 production = self.get_production(production_id)
+                warning = production.get("planner_warning") or ""
+                if warning.startswith(AUTHORED_TIMING_REPLAN_WARNING):
+                    raise ValueError(warning)
                 segments = sorted(production.get("segments", []), key=lambda item: item["index"])
                 overview = self.outputs(production_id)
                 if self._pause_if_requested(production_id):

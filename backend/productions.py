@@ -569,6 +569,7 @@ _TIMECODE_RANGE = re.compile(
     r"[-–—~～][ \t]*(?P<end_min>\d{1,3}):(?P<end_sec>[0-5]\d)"
     r"(?P<end_fraction>\.\d{1,3})?[ \t]*$"
 )
+AUTHORED_TIMING_REPLAN_WARNING = "Saved storyboard does not match the authored shot timing."
 
 # Prefer time ranges attached to explicit shot headings when they exist. A
 # screenplay often also contains broader act/section ranges; treating those as
@@ -593,6 +594,7 @@ _INTER_SHOT_SECTION_HEADING = re.compile(
     r"(?im)^[ \t]*(?:"
     r"#{1,2}[ \t]+\S[^\r\n]*|"
     r"(?:part|chapter|act|section)[ \t]+[A-Za-z0-9一二三四五六七八九十._-]+[^\r\n]*|"
+    r"(?:local generation and edit|generation notes|production notes|editing notes|post[- ]production notes)[ \t]*[:：]?[ \t]*|"
     r"第[ \t]*[A-Za-z0-9一二三四五六七八九十._-]+[ \t]*(?:部分|章|幕|节|節)[^\r\n]*"
     r")$"
 )
@@ -671,13 +673,9 @@ def _format_timecode(seconds):
 
 
 def timed_clip_groups(story):
-    """Merge only sub-five-second authored beats into an adjacent H3 clip."""
+    """Preserve authored timing parents and merge beats too short to render alone."""
     groups = copy.deepcopy(timed_story_beats(story))
     if not groups:
-        return []
-    # A source beat longer than H3's maximum needs semantic AI splitting, so it
-    # is not safe to advertise a deterministic group map for that screenplay.
-    if any(group["duration"] > MAX_SECONDS for group in groups):
         return []
     while True:
         short = next((index for index, group in enumerate(groups)
@@ -686,16 +684,14 @@ def timed_clip_groups(story):
             break
         candidates = []
         if short > 0:
-            total = groups[short - 1]["duration"] + groups[short]["duration"]
-            if total <= MAX_SECONDS:
-                candidates.append((abs(total - DEFAULT_CLIP_SECONDS), 0, short - 1, short))
+            total = groups[short]["end"] - groups[short - 1]["start"]
+            candidates.append((total > MAX_SECONDS, abs(total - DEFAULT_CLIP_SECONDS), 0, short - 1, short))
         if short + 1 < len(groups):
-            total = groups[short]["duration"] + groups[short + 1]["duration"]
-            if total <= MAX_SECONDS:
-                candidates.append((abs(total - DEFAULT_CLIP_SECONDS), 1, short, short + 1))
+            total = groups[short + 1]["end"] - groups[short]["start"]
+            candidates.append((total > MAX_SECONDS, abs(total - DEFAULT_CLIP_SECONDS), 1, short, short + 1))
         if not candidates:
             return []
-        _distance, _prefer_previous, left, right = min(candidates)
+        _needs_split, _distance, _prefer_previous, left, right = min(candidates)
         merged = {
             "start": groups[left]["start"], "end": groups[right]["end"],
             "duration": groups[right]["end"] - groups[left]["start"],
@@ -703,6 +699,13 @@ def timed_clip_groups(story):
         }
         groups[left:right + 1] = [merged]
     return groups
+
+
+def timed_group_clip_bounds(duration):
+    """Return the permitted number of whole-second renders in one parent."""
+    seconds = max(PLANNED_MIN_SECONDS, round(duration))
+    minimum = math.ceil(seconds / MAX_SECONDS)
+    return minimum, max(minimum, math.floor(duration / PLANNED_MIN_SECONDS))
 
 
 def timed_group_story(group):
@@ -733,7 +736,7 @@ def storyboard_timed_batches(groups, *, max_groups=3, max_chars=4200,
     current_chars = current_capacity = 0
     for offset, group in enumerate(rows):
         text = timed_group_story(group)
-        capacity = max(1, int(group.get("duration") or 0) // PLANNED_MIN_SECONDS)
+        capacity = timed_group_clip_bounds(group["duration"])[1]
         exceeds = bool(current) and (
             len(current) >= max(1, int(max_groups))
             or current_chars + len(text) > max(400, int(max_chars))
@@ -789,27 +792,41 @@ def authored_internal_timing(production, segment):
     story = current_episode_story(production)
     groups, beats = timed_clip_groups(story), timed_story_beats(story)
     index = int(segment.get("index", 0)) - 1
+    refs = segment.get("source_refs", {}).get("paragraph_ids", [])
+    owners = {ref.split("-", 1)[0] for ref in refs}
+    if refs:
+        owner = re.fullmatch(r"C(\d+)", next(iter(owners))) if len(owners) == 1 else None
+        if not owner:
+            return ""
+        index = int(owner[1]) - 1
     if not (0 <= index < len(groups)):
         return ""
     group = groups[index]
-    # Segment order is not proof that an AI-edited storyboard still describes
-    # this source beat. Only carry sub-beat directions when the authored group
-    # is actually present in the segment's own text. A translated/reimagined
-    # segment simply uses its structured action and duration instead.
-    segment_text = "\n".join(str(segment.get(key, "")) for key in ("story", "action"))
-    if not segment_text or group["text"].strip() not in segment_text:
-        return ""
     contained = [beat for beat in beats
                  if beat["start"] >= group["start"] and beat["end"] <= group["end"]]
     if len(contained) <= 1 or group["duration"] <= 0:
         return ""
+    # An edited clip can use the original phase offsets only if it owns the
+    # complete timing group, or a legacy clip contains that group's actual text.
+    if refs:
+        source = source_manifest_for_text(timed_group_story(group), index + 1)
+        if (refs != [row["id"] for row in source["paragraphs"]]
+                or segment.get("duration") != round(group["duration"])):
+            return ""
+    else:
+        segment_text = "\n".join(str(segment.get(key, "")) for key in ("story", "action"))
+        if group["text"].strip() not in segment_text:
+            return ""
     scale = float(segment.get("duration", group["duration"])) / group["duration"]
     names = [card.get("name", "") for card in production.get("cards", {}).get("characters", [])]
+    voiceover_speaker = default_voiceover_speaker(production)
     rows = []
     for number, beat in enumerate(contained, 1):
         start = (beat["start"] - group["start"]) * scale
         end = (beat["end"] - group["start"]) * scale
         cue = _authored_action_cue(beat["text"], names) or f"complete authored beat {number}"
+        if segment.get("dialogue") and not script_dialogue(beat["text"], voiceover_speaker):
+            cue += " Keep this phase free of spoken words."
         rows.append(f"- {start:.2f}-{end:.2f}s: {cue}")
     return "\n".join([
         "AUTHORED INTERNAL TIMING — relative to this one continuous clip:",
@@ -935,7 +952,8 @@ def _speaker_marker(value):
                 if speaker:
                     return speaker, inline_bold_cue.group("inline").strip()
     if not marker:
-        return None
+        heading = _STANDALONE_VOICEOVER_HEADING.fullmatch(value)
+        return (heading["label"], "") if heading else None
     label = re.sub(r"(?:继续|continues?)\s*$", "", marker.group("label").strip(), flags=re.I).strip()
     # Common screenplay forms put performance after a vertical bar or in a
     # trailing bracket: **Pokke｜quietly：** / Pokke (quietly):
@@ -956,9 +974,11 @@ _VOICEOVER_CUE = (
     r"(?:(?<![A-Za-z])(?:voice[\s-]*over|v\.?\s*o\.?|narration|narrator)(?![A-Za-z])|"
     r"旁白|画外音|畫外音|ナレーション|ボイスオーバー)"
 )
+_STANDALONE_VOICEOVER_HEADING = re.compile(
+    rf"(?P<label>{_VOICEOVER_CUE})(?P<qualifier>\s*[(（]\s*{_VOICEOVER_CUE}\s*[)）])?", re.I)
 _SCREENPLAY_FIELD = re.compile(
-    r"^(?:action|audio|camera|dialogue|edit|framing|music|sfx|sound(?: design)?|"
-    r"shots?|timing|transition|visuals?|voice id|动作|对白|声音|音效|画面|镜头|剪点|表演)$",
+    r"^(?:action|audio|camera|dialogue|edit|framing|music|no dialogue\.?|sfx|sound(?: design)?|"
+    r"shots?|timing|transition|visuals?|voice id|动作|对白|声音|音效|畫面|画面|鏡頭|镜头|剪点|表演)$",
     re.I)
 
 
@@ -992,8 +1012,23 @@ def _voiceover_cue_speaker(value, default=None):
     return False, None
 
 
+def _voiceover_section_boundary(raw_line, line):
+    if (raw_line.startswith(("#", ">", "```", "<", "---", "***", "___"))
+            or _SCREENPLAY_FIELD.fullmatch(line) or _SHOT_TIMECODE_RANGE.match(line)
+            or _SOURCE_TIMECODE_ONLY.fullmatch(line)):
+        return True
+    field = _speaker_marker(raw_line)
+    if not field:
+        return False
+    label, inline = field
+    candidate = _strip_script_markdown(inline)
+    return bool(raw_line.startswith(("**", "__")) or _SCREENPLAY_FIELD.fullmatch(label)
+                or editorial_speaker_label(label) or _voiceover_cue_speaker(label)[0]
+                or (candidate and candidate[0] in _DIALOGUE_OPENERS))
+
+
 def _plain_voiceover_spans(rows, voiceover_speaker=None):
-    """Read a standalone narration cue and its immediately following stanza."""
+    """Read standalone narration cues without consuming adjacent production notes."""
     for start, raw in enumerate(rows):
         marker = _speaker_marker(raw)
         if not marker or _strip_script_markdown(marker[1]):
@@ -1001,26 +1036,32 @@ def _plain_voiceover_spans(rows, voiceover_speaker=None):
         is_voiceover, owner = _voiceover_cue_speaker(marker[0], voiceover_speaker)
         if not is_voiceover:
             continue
-        lines = []
-        for index in range(start + 1, len(rows)):
-            raw_line = rows[index].strip()
+        heading = _STANDALONE_VOICEOVER_HEADING.fullmatch(_strip_script_markdown(raw))
+        # A distinct heading such as NARRATOR (V.O.) owns the whole section.
+        # A shorter cue such as Narrator: owns only the next stanza.
+        section_heading = bool(heading and heading["qualifier"])
+        body_start = start + 1
+        if section_heading:
+            while body_start < len(rows) and not rows[body_start].strip():
+                body_start += 1
+        end = body_start
+        while end < len(rows):
+            raw_line = rows[end].strip()
             line = _strip_script_markdown(raw_line)
-            if (not line or raw_line.startswith(("#", ">", "```", "<", "---", "***", "___"))
-                    or _SOURCE_TIMECODE_ONLY.fullmatch(line)
-                    or (not lines and line[0] in _DIALOGUE_OPENERS)):
-                break
-            field = _speaker_marker(raw_line)
-            if field:
-                label, inline = field
-                candidate = _strip_script_markdown(inline)
-                if (raw_line.startswith(("**", "__")) or _SCREENPLAY_FIELD.fullmatch(label)
-                        or editorial_speaker_label(label) or _voiceover_cue_speaker(label)[0]
-                        or (candidate and candidate[0] in _DIALOGUE_OPENERS)):
+            if not line:
+                if not section_heading:
                     break
-            lines.append(_clean_dialogue_value(raw_line))
-        if lines:
-            yield start, start + 1 + len(lines), {
-                "speaker": owner, "text": "\n".join(lines), "voiceover": True,
+            elif _voiceover_section_boundary(raw_line, line):
+                break
+            elif end == body_start and line[0] in _DIALOGUE_OPENERS:
+                break
+            end += 1
+        while end > body_start and not rows[end - 1].strip():
+            end -= 1
+        if end > body_start:
+            yield start, end, {
+                "speaker": owner, "voiceover": True,
+                "text": "\n".join(_clean_dialogue_value(row) for row in rows[body_start:end]),
             }
 
 
@@ -1209,7 +1250,7 @@ def locked_timed_dialogue(production, story=None):
     return groups
 
 
-def storyboard_authored_dialogue_outdated(production):
+def storyboard_authored_dialogue_outdated(production, manifest=None):
     """Detect saved storyboards created before current dialogue parsing rules.
 
     Storyboard clips may merge adjacent authored shots, so compare the ordered
@@ -1222,6 +1263,11 @@ def storyboard_authored_dialogue_outdated(production):
     for group in locked_timed_dialogue(production):
         translated = bool(group.get("requires_translation"))
         expected.extend((line, translated) for line in group.get("source_dialogue", []))
+    if not expected:
+        language = production["language"]
+        manifest = manifest if manifest is not None else production_source_manifest(production)
+        expected = [(line, not _dialogue_already_matches_language(line["text"], language))
+                    for line in _flatten_manifest(manifest, "dialogue")]
     if not expected:
         return False
     actual = [line for segment in production.get("segments", [])
@@ -1505,12 +1551,9 @@ def production_schema_for_story(story, timing=None):
     count = len(groups)
     items = schema["properties"]["segments"]
     if count:
-        items["minItems"] = count
-        items["maxItems"] = min(
-            MAX_SEGMENTS,
-            sum(max(1, math.floor(group["duration"] / PLANNED_MIN_SECONDS))
-                for group in groups),
-        )
+        bounds = [timed_group_clip_bounds(group["duration"]) for group in groups]
+        items["minItems"] = sum(minimum for minimum, _ in bounds)
+        items["maxItems"] = min(MAX_SEGMENTS, sum(maximum for _, maximum in bounds))
     elif isinstance(timing, dict):
         # Untimed planning previously advertised a per-part clip budget only
         # in prose while leaving the structured response open to 64 clips.
@@ -1603,11 +1646,10 @@ def episode_timing_targets(production, chunk_index=1, chunk_total=1, story=None)
             # shorter project setting to compress or reject their complete
             # span; H3 still rounds the final generated clips to whole seconds.
             whole = max(whole, math.ceil(part))
-        minimum = max(1, math.ceil(part / MAX_SECONDS))
-        maximum = max(minimum, math.floor(part / PLANNED_MIN_SECONDS))
-    recommended = recommended_clip_count(part)
-    if timed_groups and minimum <= len(timed_groups) <= min(maximum, MAX_SEGMENTS):
-        recommended = len(timed_groups)
+        bounds = [timed_group_clip_bounds(group["duration"]) for group in timed_groups]
+        minimum = sum(low for low, _ in bounds)
+        maximum = sum(high for _, high in bounds)
+    recommended = minimum if timed_groups else recommended_clip_count(part)
     return {
         "episode_target_seconds": whole,
         "part_target_seconds": part,
@@ -3690,15 +3732,12 @@ def fit_planned_durations(segments, target_seconds, language="en", source_story=
     requested_target = target
     timed_groups = timed_clip_groups(source_story) if source_story is not None else []
     if timed_groups:
-        minimum = len(timed_groups)
-        maximum = min(
-            MAX_SEGMENTS,
-            sum(max(1, math.floor(group["duration"] / PLANNED_MIN_SECONDS))
-                for group in timed_groups),
-        )
+        bounds = [timed_group_clip_bounds(group["duration"]) for group in timed_groups]
+        minimum = sum(low for low, _ in bounds)
+        maximum = min(MAX_SEGMENTS, sum(high for _, high in bounds))
         if not minimum <= count <= maximum:
             raise ValueError(
-                f"The planner returned {count} clips for {minimum} source-timed groups; "
+                f"The planner returned {count} clips for {len(timed_groups)} source-timed groups; "
                 f"safe subdivision permits {minimum}-{maximum} clips.")
     if not count or target < count * PLANNED_MIN_SECONDS or target > count * MAX_SECONDS:
         raise ValueError(
@@ -3719,7 +3758,16 @@ def fit_planned_durations(segments, target_seconds, language="en", source_story=
                                   " ".join(str(line.get("text", "")).strip()
                                            for line in item.get("dialogue", []))) if x)))
                      for item, before in zip(result, original)]
-        durations = [PLANNED_MIN_SECONDS] * count
+        speech_floors = [dialogue_minimum_seconds(item) for item in result]
+        if sum(speech_floors) <= target:
+            durations = speech_floors
+        elif any(round(group["duration"]) > MAX_SECONDS for group in timed_groups):
+            raise ValueError(
+                f"The authored dialogue and minimum clip lengths need {sum(speech_floors)}s "
+                f"inside a {target}s timing block. Use fewer subdivisions or assign each complete "
+                "dialogue cue to the child that owns its source paragraph.")
+        else:
+            durations = [PLANNED_MIN_SECONDS] * count
     else:
         speech_floors = [dialogue_minimum_seconds(item) for item in result]
         # Episode length is an editorial target, while authored dialogue is an
@@ -3827,30 +3875,54 @@ def fallback_segments(story, target_seconds=None, language="zh-CN", voiceover_sp
     timed_groups = timed_clip_groups(story)
     if timed_groups:
         language_name = PRODUCTION_LANGUAGES.get(language, PRODUCTION_LANGUAGES["zh-CN"])
+        split_timing = any(timed_group_clip_bounds(group["duration"])[0] > 1 for group in timed_groups)
         result = []
-        for index, group in enumerate(timed_groups):
+        for index, group in enumerate(timed_groups, 1):
             # Offline planning cannot translate safely, but it must never erase
             # authored dialogue. Preserve source words and let the warning/UI
             # make the unavailable translation explicit.
-            dialogue = [{"speaker": line["speaker"], "text": line["text"],
-                          "language": language_name,
-                          "voiceover": bool(line.get("voiceover", False))}
-                        for line in script_dialogue(group["text"], voiceover_speaker)]
-            compact = _compact_fallback_field(group["text"], 3000)
-            result.append({
-                "title": f"片段 {index + 1}", "story": compact, "setting": "",
-                "action": compact, "ending": "动作完成并保持可衔接的画面状态",
-                "duration": max(PLANNED_MIN_SECONDS, min(MAX_SECONDS, group["duration"])),
-                "duration_reason": f"依据原剧本 {group['start']}–{group['end']} 秒自然节拍",
-                "dialogue": dialogue, "image_prompt": compact,
-                # This is an emergency heuristic, not an authored declaration
-                # that the physical cast is empty.  Leave the timeline absent
-                # so apply_plan can seed it from exact visible card mentions
-                # and canonical dialogue speakers.  An explicit empty timeline
-                # remains reserved for intentional display/off-screen shots.
-                "transition_mode": "hard_cut",
-                "device_view": "auto",
-                "card_selection": {kind: [] for kind in SELECTABLE_CARD_KINDS}})
+            parts = [{"story": group["text"]}]
+            if split_timing:
+                manifest = source_manifest_for_text(timed_group_story(group), index, voiceover_speaker)
+                parts[0]["manifest"] = manifest
+                minimum, _ = timed_group_clip_bounds(group["duration"])
+                while len(parts) < minimum:
+                    largest = max(range(len(parts)), key=lambda i: len(parts[i]["manifest"]["paragraphs"]))
+                    piece = parts[largest]
+                    subdivision = split_storyboard_source_chunk(piece["story"], index, piece["manifest"])
+                    if not subdivision:
+                        raise ValueError(
+                            f"Timed group {index} cannot be split at a source paragraph. "
+                            "Use AI planning or add an authored shot boundary inside that block.")
+                    parts[largest:largest + 1] = subdivision
+            children = []
+            for part in parts:
+                manifest = part.get("manifest")
+                lines = (manifest["dialogue"] if manifest is not None
+                         else script_dialogue(part["story"], voiceover_speaker))
+                dialogue = [{"speaker": line["speaker"], "text": line["text"],
+                             "language": language_name, "voiceover": bool(line.get("voiceover", False))}
+                            for line in lines]
+                compact = _compact_fallback_field(part["story"], 3000)
+                child = {
+                    "title": f"片段 {len(result) + len(children) + 1}", "story": compact, "setting": "",
+                    "action": compact, "ending": "动作完成并保持可衔接的画面状态",
+                    "duration": max(PLANNED_MIN_SECONDS, min(MAX_SECONDS, group["duration"])),
+                    "duration_reason": f"依据原剧本 {group['start']}–{group['end']} 秒自然节拍",
+                    "dialogue": dialogue, "image_prompt": compact,
+                    # Leave the timeline absent so legacy cast detection can
+                    # distinguish physical characters from off-screen voices.
+                    "transition_mode": "hard_cut", "device_view": "auto",
+                    "card_selection": {kind: [] for kind in SELECTABLE_CARD_KINDS}}
+                if manifest is not None:
+                    child["_source_timed_group"] = index
+                    child["source_refs"] = {key: [row["id"] for row in manifest[kind]]
+                                            for key, kind in zip(SOURCE_REF_KEYS, ("scenes", "paragraphs", "dialogue", "events"))}
+                children.append(child)
+            result.extend(fit_planned_durations(children, group["duration"], language, timed_group_story(group))
+                          if split_timing else children)
+        if split_timing:
+            return result
         return (fit_planned_durations(result, target_seconds, language, story)
                 if target_seconds is not None else result)
     coarse = [x.strip() for x in re.split(r"(?<=[。！？!?；;])\s*|\n+", story) if x.strip()]
@@ -4335,7 +4407,8 @@ def bind_planned_source_contract(production, planned, planner):
     # source_refs field at all. Treat that as a legacy plan and bind it
     # deterministically. New planner responses are schema-required to include
     # the field, so an incomplete new response is still rejected below.
-    if planner != "local_ai" or not any("source_refs" in item for item in planned):
+    scoped_fallback = all(item.get("_source_timed_group") and item.get("source_refs") for item in planned)
+    if not any("source_refs" in item for item in planned) or (planner != "local_ai" and not scoped_fallback):
         _distribute_source_refs(manifest, planned)
         return manifest
     for item in planned:
@@ -4593,6 +4666,21 @@ def validate_planned_timed_batch_source_contract(groups, start_index, planned,
     result = []
     for offset, group in enumerate(groups):
         children = [segment for segment, owner in zip(cleaned, owner_sets) if owner == offset]
+        source_dialogue = manifest["chunks"][offset]["dialogue"]
+        for child in children:
+            refs = child["source_refs"]
+            rows = [row for row in source_dialogue if row["id"] in refs["dialogue_ids"]]
+            if timed_group_clip_bounds(group["duration"])[0] > 1 and any(
+                    row["paragraph_id"] not in refs["paragraph_ids"] for row in rows):
+                raise ValueError(
+                    f"Storyboard timing group {start + offset} moved dialogue away from its "
+                    "source paragraph. Keep each complete dialogue cue with its own paragraph.")
+            # Keep omitted or paraphrased model dialogue from understating
+            # the amount of speaking time required within a timed block.
+            if all(_dialogue_already_matches_language(row["text"], language) for row in rows):
+                child["dialogue"] = [
+                    {"speaker": row["speaker"], "text": row["text"], "voiceover": row["voiceover"],
+                     "language": PRODUCTION_LANGUAGES[language]} for row in rows]
         fitted = fit_planned_durations(
             children, group["duration"], language, timed_group_story(group))
         for child in fitted:
@@ -5389,13 +5477,34 @@ class ProductionManager:
         # order on every load/save. Legacy projects receive deterministic
         # source bindings once; partial or contradictory bindings remain
         # visible as errors instead of being silently repaired.
-        manifest = production_source_manifest(result)
+        saved_manifest = result.get("source_manifest")
+        story = current_episode_story(result)
+        manifest = production_source_manifest(result, story)
         _restore_unrendered_tagged_dialogue(result, manifest)
         audit_storyboard_contract(result, backfill_legacy=True, manifest=manifest)
-        if storyboard_authored_dialogue_outdated(result):
-            warning = str(result.get("planner_warning") or "").strip()
-            if (not warning or
-                    warning.startswith("Continuity guard corrected temporal cast conflicts:")):
+        warning = str(result.get("planner_warning") or "").strip()
+        if not warning or warning.startswith("Continuity guard corrected temporal cast conflicts:"):
+            # Earlier builds treated a timed script with even one overlong
+            # shot as untimed. Detect changed source bindings for the same
+            # script without touching the saved clips or their takes.
+            same_story = (isinstance(saved_manifest, dict) and
+                          saved_manifest.get("story_hash") == manifest["story_hash"])
+            saved_chunks = saved_manifest.get("chunks") if same_story else None
+            legacy_timing = (
+                bool(result["segments"])
+                and result["coverage_report"]["status"] == "error"
+                and isinstance(saved_chunks, list)
+                and bool(saved_chunks)
+                and all(isinstance(chunk, dict) for chunk in saved_chunks)
+                and [chunk.get("source_hash") for chunk in saved_chunks] !=
+                    [chunk["source_hash"] for chunk in manifest["chunks"]]
+                and any(beat["duration"] > MAX_SECONDS for beat in timed_story_beats(story))
+                and bool(timed_clip_groups(story))
+            )
+            if legacy_timing:
+                result["planner_warning"] = (
+                    AUTHORED_TIMING_REPLAN_WARNING + " Regenerate the storyboard before rendering.")
+            elif storyboard_authored_dialogue_outdated(result, manifest):
                 result["planner_warning"] = (
                     "Authored dialogue or narration is missing from the saved storyboard. "
                     "Regenerate the storyboard so every source line is preserved before rendering.")
@@ -6039,8 +6148,6 @@ class ProductionManager:
                 return int(round(
                     locked["end_seconds"] - locked["start_seconds"]))
 
-            if len(locked_groups) == len(planned):
-                return [[item] for item in planned]
             markers = [item.get("_source_timed_group") for item in planned]
             if any(marker is not None for marker in markers):
                 if not all(type(marker) is int for marker in markers):
@@ -6059,6 +6166,10 @@ class ProductionManager:
                 if cursor != len(planned):
                     raise ValueError("A subdivided plan reordered its authored timing blocks.")
                 return grouped
+
+            if len(locked_groups) == len(planned) and all(
+                    generated_seconds(locked) <= MAX_SECONDS for locked in locked_groups):
+                return [[item] for item in planned]
 
             # Compatibility for callers and saved plans created before source
             # group tags existed: fitted child durations still identify the
@@ -8141,6 +8252,15 @@ def planning_payload(production, story=None, chunk_index=1, chunk_total=1, previ
     timing = (copy.deepcopy(timing_override) if isinstance(timing_override, dict)
               else episode_timing_targets(production, chunk_index, chunk_total, source_story))
     locked_dialogue = locked_timed_dialogue(production, source_story)
+    authored_beats = timed_story_beats(current_episode_story(production)) if timing.get("timed_clip_groups") else []
+    for group in timing.get("timed_clip_groups", []):
+        phases = [beat for beat in authored_beats
+                  if group["start_seconds"] <= beat["start"] and beat["end"] <= group["end_seconds"]]
+        if len(phases) > 1:
+            group["authored_phases"] = [
+                {"start_seconds": beat["start"], "end_seconds": beat["end"],
+                 "dialogue_count": len(script_dialogue(beat["text"], default_voiceover_speaker(production)))}
+                for beat in phases]
     source_manifest = (copy.deepcopy(source_manifest_override)
                        if isinstance(source_manifest_override, dict)
                        else source_manifest_for_text(source_story, chunk_index))
@@ -8179,7 +8299,11 @@ def planning_payload(production, story=None, chunk_index=1, chunk_total=1, previ
                                       for kind in OVERVIEW_CARD_KINDS},
         "continuity_rules": production["continuity_notes"],
         "request": ("Plan this complete part in order. When episode_timing.timed_clip_groups is non-empty, preserve "
-                    "each source-driven group in order and never merge across groups. You may subdivide a group only "
+                    "each source-driven group in order and never merge across groups. A group longer than 15 seconds "
+                    "must be subdivided into 5–15 second generation clips in the same original time window. Keep each "
+                    "complete dialogue cue with its source paragraph and allow enough time for it to be spoken. "
+                    "If a group lists authored_phases, preserve their order, offsets and dialogue counts. "
+                    "For groups within 15 seconds, subdivide only "
                     "when sequential action, dialogue timing or more than four visible identities make one generation clip unsafe; "
                     "the child durations must cover the parent group exactly. Otherwise normally return exactly "
                     "episode_timing.recommended_clip_count clips, "

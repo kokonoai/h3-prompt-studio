@@ -1604,6 +1604,95 @@ She pushes the cup toward the listener.
     assert sum(segment["duration"] for segment in production["segments"]) == 11
 
 
+def test_long_authored_shots_keep_exact_parent_timing_and_source_dialogue(tmp_path):
+    manager, source, _projects, _assets, _store_asset = _rig(tmp_path)
+    verse = ("I remember the river each evening when our windows were open,\n\n"
+             "and how we stayed together until every light on the far bank went out.")
+    screenplay = f"""Shot 01 | 00:00–00:02 | Night
+
+An unlit riverbank fills the frame.
+
+Shot 02 | 00:02–00:18 | The River
+
+An open window catches the last light.
+
+NARRATOR (V.O.)
+
+{verse}
+
+Sound
+Faint water beneath the voice.
+
+Shot 03 | 00:18–00:34 | The Far Bank
+
+A lantern swings from a hook.
+
+The final light goes out.
+
+Local Generation and Edit
+
+This post-production footer must never enter a clip.
+"""
+    production = manager.create({"source_project": source, "brief": screenplay,
+                                 "episode_minutes": .5, "language": "en"})
+    groups = timed_clip_groups(screenplay)
+    assert [(group["start"], group["end"], group["duration"]) for group in groups] == [
+        (0, 18, 18), (18, 34, 16)]
+    assert "An unlit riverbank fills the frame." in groups[0]["text"]
+    assert "An open window catches the last light." in groups[0]["text"]
+    assert all("Local Generation and Edit" not in group["text"] for group in groups)
+
+    locked = locked_timed_dialogue(production)
+    narration = {"speaker": "Narrator", "text": verse, "language": "English", "voiceover": True}
+    assert [group["source_dialogue"] for group in locked] == [[narration], []]
+    timing = episode_timing_targets(production)
+    assert timing["part_target_seconds"] == 34
+    assert timing["feasible_clip_count"]["minimum"] >= 4
+
+    manifest = timed_batch_source_manifest(groups, 1, "Narrator")
+    first, second = manifest["chunks"]
+    assert all("post-production footer" not in row["text"] for row in manifest["paragraphs"])
+    assert [row["text"] for row in manifest["dialogue"]] == [verse]
+
+    def child(title, chunk, paragraphs, duration):
+        timeline = dict.fromkeys(("visible_start", "visible_end", "enters", "exits",
+                                  "offscreen", "mentioned_only"), [])
+        clip = _planned_clip(title, [], timeline)
+        paragraph_ids = {row["id"] for row in paragraphs}
+        clip["duration"] = duration
+        clip["source_refs"] = {
+            "scene_ids": list(dict.fromkeys(row["scene_id"] for row in paragraphs)),
+            "paragraph_ids": [row["id"] for row in paragraphs],
+            "dialogue_ids": [row["id"] for row in chunk["dialogue"]
+                             if row["paragraph_id"] in paragraph_ids],
+            "event_ids": [row["id"] for row in chunk["events"]
+                          if row["paragraph_id"] in paragraph_ids],
+        }
+        return clip
+
+    spoken_paragraph = first["dialogue"][0]["paragraph_id"]
+    split = next(index for index, row in enumerate(first["paragraphs"])
+                 if row["id"] == spoken_paragraph)
+    planned = [
+        child("The window", first, first["paragraphs"][:split], 11),
+        child("The whole memory", first, first["paragraphs"][split:], 7),
+        child("The lantern", second, second["paragraphs"][:-1], 8),
+        child("The final light", second, second["paragraphs"][-1:], 8),
+    ]
+    checked = validate_planned_timed_batch_source_contract(groups, 1, planned, "en", "Narrator")
+
+    assert [row["_source_timed_group"] for row in checked] == [1, 1, 2, 2]
+    assert [sum(row["duration"] for row in checked if row["_source_timed_group"] == number)
+            for number in (1, 2)] == [18, 16]
+    assert all(5 <= row["duration"] <= 15 for row in checked)
+    assert 7 < dialogue_minimum_seconds({"dialogue": [narration]}) <= checked[1]["duration"]
+
+    saved = manager.apply_plan(production["id"], checked, "local_ai")
+    assert saved["coverage_report"]["status"] == "ok"
+    assert [row["dialogue"] for row in saved["segments"]] == [[], [narration], [], []]
+    assert [row["duration"] for row in saved["segments"]] == [row["duration"] for row in checked]
+
+
 def test_storyboard_output_budget_never_exceeds_local_client_limit():
     assert storyboard_output_token_budget(1) == 3100
     assert storyboard_output_token_budget(2) == 4096
@@ -2014,6 +2103,49 @@ def test_untimed_narrator_stanza_stays_together_at_planner_chunk_boundary():
     _, narration_chunk = storyboard_planning_chunks(story)
     assert script_dialogue(narration_chunk, "Narrator") == [
         {"speaker": "Narrator", "text": "光落下来，\n水面亮了一下。", "voiceover": True}]
+
+
+def test_colonless_voiceover_heading_keeps_paragraphs_in_untimed_source_contract(tmp_path):
+    manager, source, _projects, _assets, _store_asset = _rig(tmp_path)
+    verse = "There is no need to hurry.\n\nLet the light settle.\n\nJust stay."
+    screenplay = (
+        "VOICE ID | NARRATOR_V1\n\nShot 01 | Open window\n\n"
+        f"Action\nThe room darkens.\n\nNARRATOR (V.O.)\n{verse}\n\n"
+        "Sound\nLeave the room tone under the voice."
+    )
+    expected = {"speaker": "Narrator", "text": verse, "voiceover": True}
+    assert script_dialogue(screenplay, "Narrator") == [expected]
+    assert script_dialogue("VOICE ID | NARRATOR_V1\nVoice\nA warm baritone.", "Narrator") == []
+    story_near_boundary = "A" * (1997 - len(verse) - len("NARRATOR (V.O.)\n"))
+    story_near_boundary += "\n\nNARRATOR (V.O.)\n" + verse + "\n\nSound\nRoom tone."
+    spoken_chunk, remaining = storyboard_planning_chunks(story_near_boundary)
+    assert "Sound" not in spoken_chunk and "Sound" in remaining
+    assert script_dialogue(spoken_chunk, "Narrator") == [expected]
+    assert source_manifest_for_text(spoken_chunk, voiceover_speaker="Narrator")["dialogue"][0]["text"] == verse
+
+    production = manager.create({"source_project": source, "brief": screenplay, "language": "en"})
+    assert locked_timed_dialogue(production) == []
+    chunk, = production_source_manifest(production)["chunks"]
+    refs = {key: [row["id"] for row in chunk[kind]] for key, kind in (
+        ("scene_ids", "scenes"), ("paragraph_ids", "paragraphs"),
+        ("event_ids", "events"), ("dialogue_ids", "dialogue"),
+    )}
+    planned = [{"title": "Open window", "story": screenplay, "action": screenplay,
+                "duration": 12, "dialogue": [], "source_refs": refs,
+                "cast_timeline": {"visible_start": [], "visible_end": [], "offscreen": ["Narrator"]}}]
+    production = manager.apply_plan(production["id"], planned, "local_ai")
+    segment, = production["segments"]
+    assert production["coverage_report"]["status"] == "ok"
+    assert segment["dialogue"] == [{**expected, "language": "English"}]
+    project = manager.materialise(production["id"], segment["id"])["project"]
+    compiled = compile_project(project)
+    assert compiled["valid"], compiled["issues"]
+    assert "Spoken-utterance count is exactly 1 utterance total" in compiled["prompt"]
+    assert compiled["prompt"].count("Just stay.") == 1
+    assert "Leave the room tone under the voice." in compiled["prompt"]
+
+    segment["dialogue"] = []
+    assert manager.save(production)["planner_warning"].startswith("Authored dialogue or narration is missing")
 
 
 def test_tagged_screenplay_preserves_multiline_speech_and_source_ids():
