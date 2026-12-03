@@ -721,6 +721,16 @@ def test_global_dependency_failure_still_pauses_episode_immediately():
     assert "required lora_name" in state["automation"]["last_error"]
 
 
+def test_an_old_rejected_take_does_not_block_a_new_prompt_revision():
+    segments = [{"id": "clip", "status": "ready", "prompt_updated_at": 20}]
+    rejected = {"status": "succeeded", "quality_review": {"status": "failed"}}
+    row = {"segment_id": "clip", "candidates": [{**rejected, "created_at": 10}]}
+    overview = {"segments": [row]}
+    assert ProductionAutomationManager._quality_blocked_rows(overview, segments) == []
+    row["candidates"].append({**rejected, "created_at": 21})
+    assert ProductionAutomationManager._quality_blocked_rows(overview, segments) == [row]
+
+
 def test_resuming_does_not_rerender_a_rejected_take_without_human_approval():
     manager, state, submitted_ids, merged = fake_manager(
         rejected_take=True,

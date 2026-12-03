@@ -1413,6 +1413,39 @@ def test_mocked_media_probe_and_vision_refusal_for_audio(server, monkeypatch):
     assert response.status_code == 400 and "does not hear" in response.json()["detail"]
 
 
+@pytest.mark.parametrize("kind,extension", [("image", "png"), ("audio", "wav"), ("video", "mp4")])
+def test_studio_transfer_resolves_each_reference_media_type(tmp_path, monkeypatch, kind, extension):
+    from backend import compiler, comfy_transfer
+
+    monkeypatch.setenv("H3_STUDIO_DATA", str(tmp_path / "studio-data"))
+    sys.modules.pop("backend.app", None)
+    module = importlib.import_module("backend.app")
+    project = new_project()
+    project["mode"] = "ref2va"
+    ident = str(uuid.uuid4())
+    folder = module.DATA / "assets" / ident
+    folder.mkdir(parents=True)
+    source = folder / f"source.{extension}"
+    source.write_bytes(b"test reference")
+    metadata = folder / "metadata.json"
+    metadata.write_text(json.dumps({"filename": source.name, "media_type": kind}), encoding="utf-8")
+    monkeypatch.setattr(compiler, "compile_project", lambda _project: {"valid": True, "prompt": "Render"})
+
+    def capture(_project, _prompt, _config, resolve_asset, **_template):
+        return resolve_asset({"id": ident, "media_type": kind})
+
+    monkeypatch.setattr(comfy_transfer, "build_transfer", capture)
+    assert module.build_studio_transfer(project, "Render") == source.resolve()
+    metadata.write_text(json.dumps({"filename": source.name, "media_type": "wrong"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="reference type does not match"):
+        module.build_studio_transfer(project, "Render")
+    metadata.write_text(json.dumps({"filename": "../outside", "media_type": kind}), encoding="utf-8")
+    unused = folder.parent / "outside"
+    unused.write_bytes(b"outside library asset folder")
+    with pytest.raises(ValueError, match=f"{kind} reference file is not available"):
+        module.build_studio_transfer(project, "Render")
+
+
 def test_portable_roundtrip_rewrites_asset_ids_and_preserves_story_dialogue(server):
     module, client, _ = server
     p = saved_project(module, client)

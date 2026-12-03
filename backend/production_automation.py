@@ -345,8 +345,13 @@ class ProductionAutomationManager:
                 continue
             if segment.get("status") != "ready" or segment.get("stale_reasons"):
                 continue
+            prompt_updated_at = segment.get("prompt_updated_at")
+            has_prompt_revision = type(prompt_updated_at) in (int, float) and prompt_updated_at > 0
             rejected = [run for run in row.get("candidates", [])
                         if run.get("status") == "succeeded"
+                        and (not has_prompt_revision or
+                             (type(run.get("created_at")) in (int, float)
+                              and run["created_at"] >= prompt_updated_at))
                         and run.get("quality_review", {}).get("status") == "failed"
                         and not run.get("quality_review", {}).get("accepted")]
             if rejected:

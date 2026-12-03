@@ -504,8 +504,11 @@ def build_studio_transfer(project, prompt):
         meta = asset_meta(asset['id'])
         folder = (DATA / 'assets' / safe_id(asset['id'])).resolve()
         path = (folder / meta['filename']).resolve()
-        if not path.is_relative_to(folder) or meta.get('media_type') != 'image':
-            raise ValueError('This photo is not available in the Studio library.')
+        kind = asset.get('media_type')
+        if kind not in ('image', 'audio', 'video') or meta.get('media_type') != kind:
+            raise ValueError('The reference type does not match the Studio library file. Add the correct reference again.')
+        if not path.is_relative_to(folder) or not path.is_file():
+            raise ValueError(f'The {kind} reference file is not available in the Studio library. Add it again before sending.')
         return path
     profile_id = render.get('workflow_profile_id', 'builtin')
     profile = video_workflow_manager().get(profile_id)
