@@ -13,6 +13,7 @@ import uuid
 from pathlib import Path
 
 from .comfy_transfer import FL_LORA, REF_LORA
+from .dialogue_audio import speech_like_events
 from .projects import PROMPT_VERSIONS, atomic_json, check_project, safe_id, shot, uid
 from .video_workflows import REF8_WORKFLOW_ID, ref8_recipe_settings
 from .video_workflows import REF8_LORA
@@ -1389,6 +1390,34 @@ def source_manifest_for_text(text, chunk_index=1, voiceover_speaker=None):
             "scenes": scenes, "paragraphs": paragraphs, "dialogue": dialogue, "events": events}
 
 
+_AMBIENCE_FIELD = re.compile(
+    r"(?:sound(?:scape| design)?|ambience|ambient sound|sfx|声音|聲音|音效|環境音|环境音)", re.I)
+
+
+def authored_ambience(production, segment):
+    """Keep explicitly assigned sound notes on clips without spoken cues."""
+    from .dialogue_audio import speech_like_events
+
+    owned = set(segment.get("source_refs", {}).get("paragraph_ids", []))
+    sounds = []
+    for chunk in production.get("source_manifest", {}).get("chunks", []):
+        paragraphs = chunk["paragraphs"]
+        for index, row in enumerate(paragraphs):
+            if row["id"] not in owned:
+                continue
+            label, value = _speaker_marker(row["text"]) or (_strip_script_markdown(row["text"]), "")
+            if not _AMBIENCE_FIELD.fullmatch(label):
+                continue
+            value = _strip_script_markdown(value)
+            if not value and index + 1 < len(paragraphs):
+                following = paragraphs[index + 1]
+                if following["id"] in owned and following["kind"] == "action":
+                    value = following["text"]
+            if value and not speech_like_events(value):
+                sounds.append(value)
+    return "\n".join(dict.fromkeys(sounds))[:2000]
+
+
 def production_source_manifest(production, story=None):
     """Derive the complete current-episode manifest using planner boundaries."""
     story = story if story is not None else current_episode_story(production)
@@ -2034,6 +2063,12 @@ def _name_occurs(alias, text):
     return alias in haystack
 
 
+_SINGLE_VISIBLE_FIGURE = re.compile(
+    r"\b(?:one|a single|the only)\s+(?:visible\s+|on[- ]screen\s+)?human figure\b", re.I)
+_GENERIC_FIGURE_LABEL = re.compile(
+    r"(?:(?:the|visible|seated|silent|human|adult|ink wash) )*figure")
+
+
 def character_aliases(production, story=None):
     """Map screenplay-local cast labels to canonical character cards.
 
@@ -2049,13 +2084,31 @@ def character_aliases(production, story=None):
     for card in characters:
         if card.get("id"):
             identity_groups.setdefault(character_identity_key(card.get("name")), []).append(card)
+    # A script declaring one human figure can still produce separate generic
+    # labels for the same person. Require one illustrated, unambiguous anchor
+    # and keep named characters and separately sourced figures independent.
+    authored_story = current_episode_story(production) if "brief" in production else str(story or "")
+    first_shot = _SHOT_TIMECODE_RANGE.search(authored_story) or _TIMECODE_RANGE.search(authored_story)
+    figure_owner = None
+    if first_shot and _SINGLE_VISIBLE_FIGURE.search(authored_story[:first_shot.start()]):
+        figure_keys = [key for key in identity_groups if _GENERIC_FIGURE_LABEL.fullmatch(key)]
+        figures = [card for key in figure_keys for card in identity_groups[key]]
+        pictured = [card for card in figures if card.get("asset_ids")]
+        voice_owners = {voice.get("character_card_id") for voice in production.get("cards", {}).get("voices", [])}
+        if len(figure_keys) > 1 and len(pictured) == 1 and not any(
+                card.get("subject_id") or card.get("voice_card_id") or card["id"] in voice_owners
+                for card in figures if card is not pictured[0]):
+            figure_owner = pictured[0]
+            for key in figure_keys:
+                del identity_groups[key]
+            identity_groups[character_identity_key(figure_owner["name"])] = figures
     # A legacy project may already contain both ``Koko`` and ``KOKO_FINAL``.
     # Route every spelling to one real card, preferring the ordinary name and
     # its identity image.  Keep the duplicate record inert so old IDs remain
     # readable without allowing an assetless production label to become a new
     # visible performer.
     for group in identity_groups.values():
-        owner = _preferred_identity_card(group)
+        owner = figure_owner if figure_owner and figure_owner in group else _preferred_identity_card(group)
         values = {
             str(value or "").strip().casefold()
             for card in group
@@ -2720,6 +2773,8 @@ def effective_cast_timeline(production, segment, roles=None):
     roles = roles or character_presence_roles(production, segment)
     cards = production.get("cards", {}).get("characters", [])
     aliases_by_card = character_aliases(production)
+    canonical = {alias: card["name"] for card in cards
+                 for alias in aliases_by_card.get(card.get("id"), set())}
     alias_role = {alias: roles.get(card.get("id"), "absent")
                   for card in cards for alias in aliases_by_card.get(card.get("id"), set())}
 
@@ -2728,7 +2783,8 @@ def effective_cast_timeline(production, segment, roles=None):
 
     source = normalise_cast_timeline(
         segment.get("cast_timeline"), segment.get("card_selection", {}).get("characters", []))
-    physical = {key: [name for name in source[key] if role_for(name) == "physical"]
+    physical = {key: list(dict.fromkeys(canonical[name.strip().casefold()] for name in source[key]
+                                       if role_for(name) == "physical"))
                 for key in ("visible_start", "visible_end", "enters", "exits")}
     # A planner can label a performer as off-screen even when deterministic
     # visual prose places that identity in the set. Filtering the bad bucket is
@@ -2753,7 +2809,7 @@ def effective_cast_timeline(production, segment, roles=None):
         physical["visible_end"].append(name)
         physical_labels.update(aliases)
     physical["offscreen"] = list(dict.fromkeys(
-        [name for name in source["offscreen"] if role_for(name) == "offscreen"] +
+        [canonical[name.strip().casefold()] for name in source["offscreen"] if role_for(name) == "offscreen"] +
         [card["name"] for card in cards if roles.get(card.get("id")) == "offscreen"]))
     physical["mentioned_only"] = list(dict.fromkeys(
         [name for name in source["mentioned_only"] if role_for(name) == "absent"] +
@@ -2761,6 +2817,31 @@ def effective_cast_timeline(production, segment, roles=None):
          any(alias in {str(value).strip().casefold() for value in source["mentioned_only"]}
              for alias in aliases_by_card.get(card.get("id"), set()))]))
     return physical
+
+
+_NARRATION_DIRECTION_LEAD = re.compile(
+    r"^(?:(?:a|an|the)\s+)?(?:off[- ]screen\s+)?(?:narrator|voice(?:[- ]?over)?)\b"
+    r"|^(?:旁白|画外音|畫外音|ナレーション|ボイスオーバー)",
+    re.IGNORECASE,
+)
+
+
+def _cast_free_visual_text(value, dialogue):
+    """Keep scenery prose while leaving narration in its structured cues."""
+    speaker_leads = [
+        re.compile(r"^(?:(?:a|an|the)\s+)?" + re.escape(name) + r"(?!\w)", re.I)
+        for name in dict.fromkeys(
+            str(line.get("speaker") or "").strip() for line in dialogue if line.get("voiceover"))
+        if name
+    ]
+    sentences = re.split(r"(?<=[.!?。！？])\s+|[\r\n]+", value.strip())
+    visual = [
+        sentence for sentence in sentences
+        if not ((_NARRATION_DIRECTION_LEAD.match(sentence)
+                 or any(lead.match(sentence) for lead in speaker_leads))
+                and speech_like_events(sentence))
+    ]
+    return value if len(visual) == len(sentences) else " ".join(visual).strip()
 
 
 def effective_temporal_cast_lock(production, segment, roles=None):
@@ -2774,6 +2855,7 @@ def effective_temporal_cast_lock(production, segment, roles=None):
     imagined = [card["name"] for card in cards if roles.get(card.get("id")) == "imagined"]
     reflected_ids = set(reflected_character_ids(production, segment))
     reflected = [card["name"] for card in cards if card.get("id") in reflected_ids]
+    has_physical_cast = any(physical[key] for key in ("visible_start", "visible_end", "enters", "exits"))
     text = "\n".join(str(segment.get(key, "")) for key in
                      ("story", "setting", "action", "ending", "image_prompt"))
     extra = [
@@ -2796,9 +2878,15 @@ def effective_temporal_cast_lock(production, segment, roles=None):
         extra.append(
             "MIRROR GEOMETRY LOCK: no named character reflection is authored in this clip. Mirrors show only the established environment, light and abstract glare; never copy a physical actor, reference portrait, display identity or absent character into a mirror. Do not add extra mirror panels, portraits, reflected phones or duplicate figures.")
     absent = [card["name"] for card in cards if roles.get(card.get("id")) == "absent"]
-    if absent:
+    if absent and has_physical_cast:
         extra.append(
             "EMOTIONAL SUBTEXT LOCK: express longing, affection or thought about absent identities only through the physical actor's eyes, breath, pause, posture and an already scripted prop or screen cue. Do not materialize an absent person as a companion, ghost, silhouette, reflection, portrait or background extra unless that identity is explicitly listed in the display or memory roster above.")
+    if (not (has_physical_cast or display or imagined or reflected)
+            and all(line.get("voiceover") for line in segment.get("dialogue", []))):
+        extra.append(
+            "CAST-FREE SHOT LOCK: show only the authored setting, objects and environmental motion. "
+            "Keep every frame free of people, faces, portraits, person-shaped silhouettes and human reflections. "
+            "Preserve the authored reflections of light, sky, water or landscape.")
     base_lock = temporal_cast_lock(effective)
     if reflected:
         base_lock = base_lock.replace(
@@ -3091,6 +3179,13 @@ def segment_identity_repair_reasons(production, segment):
         for name in segment.get("cast_timeline", {}).get(key, [])
         if str(name).strip()
     }
+    for card_id, labels in alias_sets.items():
+        visible_spellings = timeline_labels & labels
+        distinct_cards = [card for card in characters.values()
+                          if card.get("name", "").strip().casefold() in visible_spellings]
+        if len(distinct_cards) > 1 and roles.get(card_id) == "physical":
+            reasons.append("本段把同一角色的多个称呼当成了不同人物，请重新生成本段提示词和视频")
+            break
     misplaced_remote = [
         card.get("name", "") for card in characters.values()
         if roles.get(card.get("id")) in ("display", "offscreen", "imagined") and
@@ -3107,6 +3202,13 @@ def segment_identity_repair_reasons(production, segment):
                      if roles.get(card_id) == "display"]
     current_device_lock = device_screen_geometry_lock(segment, display_names)
     saved_prompt = str(segment.get("video_prompt", "") or "")
+    if saved_prompt and not any(line.get("text", "").strip() for line in segment.get("dialogue", [])):
+        from .narrative_prompt import _brief_series_style
+        series_style = _brief_series_style(production.get("series_voice_style"))
+        scoped_series = (series_style and series_style in saved_prompt and
+                         "Use stable recurring voice identities." in saved_prompt)
+        if scoped_series or "VOICE DIRECTION — CURRENT CLIP ONLY" in saved_prompt:
+            reasons.append("本段没有对白，但旧提示词仍包含朗读指导，请重新生成本段提示词和视频")
     device_upgrade_needed = bool(
         ("STATIC-DISPLAY GEOMETRY LOCK" in current_device_lock and
          "STATIC-DISPLAY GEOMETRY LOCK" not in saved_prompt) or
@@ -5660,9 +5762,26 @@ class ProductionManager:
                    "current_episode", "episodes", "card_collection_id", "card_collection_name", "overview_asset_ids", "series_voice_style"}
         if not isinstance(body, dict) or set(body) - allowed:
             raise ValueError("Production update contains unsupported fields.")
+        voice_only = bool(body) and set(body) <= {"cards", "series_voice_style"}
+        if voice_only and "cards" in body:
+            submitted_cards = normalise_cards(body["cards"])
+            voice_only = all(submitted_cards[kind] == current["cards"][kind]
+                             for kind in CARD_KINDS if kind != "voices")
+        prior_context = production_context_hash(current) if voice_only else None
         for key in allowed:
             if key in body:
                 current[key] = copy.deepcopy(body[key])
+        if voice_only:
+            # Speaking style and audio references cannot affect clips with no
+            # spoken cue. Keep their existing takes eligible for assembly.
+            current["cards"] = normalise_cards(current["cards"])
+            for voice in current["cards"]["voices"]:
+                voice["language"] = current["language"]
+            new_context = production_context_hash(current)
+            for segment in current["segments"]:
+                if (segment.get("project_id") and segment.get("context_hash") == prior_context
+                        and not segment.get("dialogue")):
+                    segment["context_hash"] = new_context
         return self.save(current, allow_task_state_transition="task_state" in body)
 
     def apply_episode_plan(self, ident, planned, planner, warning=None):
@@ -6554,11 +6673,9 @@ class ProductionManager:
         base["duration"] = segment["duration"]
         base["aspect_ratio"] = production["video_aspect_ratio"]
         base["story"] = {"text": segment["story"] or segment["action"], "locked": True}
-        # Sound belongs to this exact clip. Never inherit an unrelated room tone
-        # or score from the Studio master/previous materialised clip; the local
-        # planner may author fresh values and the safe compiler otherwise leaves
-        # them unspecified.
-        base["soundscape"] = ""
+        # Preserve explicit local ambience on speech-free clips. Do not inherit
+        # room tone or a score from the master or the preceding clip.
+        base["soundscape"] = authored_ambience(production, segment) if not segment["dialogue"] else ""
         base["music"] = ""
         base["authoring_mode"] = "full"
         simple = base.get("simple") if isinstance(base.get("simple"), dict) else {}
@@ -6615,9 +6732,6 @@ class ProductionManager:
             return canonicalise_character_mentions(
                 _without_structured_dialogue(value), production, relevant_cards["characters"])
 
-        # Render exact selected-card names into the detached clip project. The
-        # source episode and card library retain their authored language.
-        base["story"]["text"] = clip_text(segment["story"] or segment["action"])
         # A project-level style/card selection must reach the actual H3 prompt,
         # not only the local planner. The production style bible copied from
         # the source project remains the fallback when no card was authored.
@@ -6736,6 +6850,16 @@ class ProductionManager:
             raise ValueError("Collective dialogue needs at least one selected visible character")
         for collective in collective_subjects:
             collective["collective_member_ids"] = list(visible)
+        cast_free = not (visible or display or imagined or reflected)
+
+        def visual_clip_text(value):
+            text = clip_text(value)
+            return _cast_free_visual_text(text, segment["dialogue"]) if cast_free else text
+
+        # The detached render gets the visual portion of an audio-only scene.
+        # Keep the storyboard and the structured narration as authored.
+        base["story"]["text"] = (
+            visual_clip_text(segment["story"]) or visual_clip_text(segment["action"]))
         presence_roles = character_presence_roles(production, segment)
         cast_lock = effective_temporal_cast_lock(production, segment, presence_roles)
         prop_lock = inscribed_prop_continuity_lock(relevant_cards["props"])
@@ -6762,10 +6886,10 @@ class ProductionManager:
                                     if sid in character_by_subject) or "none"
         scene = shot(segment["duration"])
         scene.update({"action": "\n\n".join(x for x in [
-                clip_text(segment["action"] or segment["story"]), cast_lock, prop_lock] if x),
-            "setting": clip_text(segment["setting"]),
+                visual_clip_text(segment["action"] or segment["story"]), cast_lock, prop_lock] if x),
+            "setting": visual_clip_text(segment["setting"]),
             "final_state": "\n\n".join(x for x in [
-                clip_text(segment["ending"]),
+                visual_clip_text(segment["ending"]),
                 f"FINAL-FRAME CAST LOCK: show exactly {final_cast} as physical cast in the real location; every other named identity is physically absent.",
                 f"FINAL-FRAME DISPLAY LOCK: {final_display} may appear only inside the declared bounded device/remote display.",
                 f"FINAL-FRAME MEMORY LOCK: {final_imagined} may appear only as the declared non-diegetic thought/memory image.",
@@ -6784,8 +6908,8 @@ class ProductionManager:
             line["speaker"] for line in segment["dialogue"]
             if line["speaker"].strip().casefold() not in voiced_speaker_keys
         ]
-        voice_context = voice_prompt_context(
-            production, selected_voices, uncarded_speakers)
+        voice_context = (voice_prompt_context(production, selected_voices, uncarded_speakers)
+                         if lines else "")
         custom_style = production.get('visual_style_custom', '')
         style_bible = production.get('style_bible', '')
         distinct_style_bible = style_bible if style_bible.strip().casefold() != custom_style.strip().casefold() else ""
@@ -6825,7 +6949,7 @@ class ProductionManager:
         # Inheriting them leaked an unrelated old scene into every new clip.
         source_instructions = "" if source.get("production_link") else source.get("custom_instructions", "")
         narrative_version = production["prompt_version"] in ("continuity_director", "storyboard_narrative")
-        if narrative_version:
+        if narrative_version and lines:
             characters_by_id = {card["id"]: card for card in production["cards"]["characters"]}
             local_subjects_by_name = {subject["name"].strip().casefold(): subject["id"]
                                       for subject in base["subjects"]}

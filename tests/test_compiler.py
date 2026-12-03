@@ -279,6 +279,31 @@ def test_prompt_versions_lock_silent_clips(prompt_version):
     assert "Spoken-utterance count is exactly zero" in result["prompt"]
 
 
+@pytest.mark.parametrize("prompt_version", ["continuity_director", "storyboard_narrative"])
+def test_narrative_versions_omit_speech_direction_for_clips_with_only_effects(prompt_version):
+    p = project()
+    p.update(prompt_version=prompt_version, production_language="en")
+    p["narrative_voice"] = {
+        "series_style": "Plain, meditative delivery with significant pauses.",
+        "cards": [{"subject_id": "s", "description": "Keep the established husky voice."}],
+        "uncarded_speakers": ["Visitor"],
+    }
+    p["shots"][0]["action"] = "Visitor releases one brief sigh and opens the door."
+
+    result = compile_project(p)
+
+    assert result["valid"], result["issues"]
+    text = result["prompt"]
+    assert "meditative delivery" not in text
+    assert "established husky voice" not in text
+    assert "Use stable recurring voice identities" not in text
+    assert "Spoken dialogue follows the project language" not in text
+    assert "<d>" not in text
+    assert "Quiet room tone" in text and "The hinge creaks" in text
+    assert "Visitor=one brief wordless sigh" in text
+    assert "Spoken-utterance count is exactly zero" in text
+
+
 @pytest.mark.parametrize("prompt_version", ["classic", "continuity_director", "storyboard_narrative"])
 def test_prompt_versions_allow_only_named_authored_wordless_reaction(prompt_version):
     p = project()

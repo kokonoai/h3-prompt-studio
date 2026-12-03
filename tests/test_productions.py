@@ -2933,6 +2933,41 @@ def test_materialise_keeps_silent_selected_cast_visible_and_voiceover_offscreen(
     assert [names[ident] for ident in scene["offscreen_subject_ids"]] == ["C"]
 
 
+def test_narrated_landscape_keeps_speech_out_of_visual_direction(tmp_path):
+    manager, source, _projects, _assets, _store_asset = _rig(tmp_path)
+    narrator, absent_figure = _card("Narrator"), _card("Ink-wash Figure")
+    production = manager.create({
+        "source_project": source, "language": "en", "brief": "The tide covers the silt hook.",
+        "cards": {"characters": [narrator, absent_figure]},
+    })
+    clip = _planned_clip("The quiet sandbar", ["Narrator"], {
+        "visible_start": [], "visible_end": [], "offscreen": ["Narrator"],
+        "mentioned_only": ["Ink-wash Figure"],
+    })
+    clip.update(
+        story="The tide covers the silt hook. The Narrator speaks on bringing peace to the soul.",
+        action="The bright water reflects the sky.",
+        setting="An elevated view of the sandbar.",
+        dialogue=[{"speaker": "Narrator", "text": "Let peace return.",
+                   "language": "English", "voiceover": True}],
+    )
+    production = manager.apply_plan(production["id"], [clip], "local_ai")
+    materialised = manager.materialise(production["id"], production["segments"][0]["id"])
+    project = materialised["project"]
+    compiled = compile_project(project)
+
+    assert compiled["valid"], compiled["issues"]
+    assert "The tide covers the silt hook." in compiled["prompt"]
+    assert "The bright water reflects the sky." in compiled["prompt"]
+    assert "The Narrator speaks on" not in compiled["prompt"]
+    assert compiled["prompt"].count("<d>[English] Let peace return.</d>") == 1
+    assert "The Narrator speaks on" in materialised["production"]["segments"][0]["story"]
+    assert "CAST-FREE SHOT LOCK" in project["production_render_override"]
+    assert "EMOTIONAL SUBTEXT LOCK" not in compiled["prompt"]
+    assert project["shots"][0]["visible_subject_ids"] == []
+    assert len(project["shots"][0]["offscreen_subject_ids"]) == 1
+
+
 @pytest.mark.parametrize("narrator_in_frame", [False, True])
 def test_saved_take_requires_reference_only_if_narrator_appears(tmp_path, narrator_in_frame):
     manager, source, _projects, _assets, _store_asset = _rig(tmp_path)
@@ -3454,6 +3489,51 @@ def test_legacy_final_character_card_reuses_base_identity_image_when_rebuilding_
     assert "KOKO_FINAL" not in result["project"]["story"]["text"]
 
 
+def test_single_authored_figure_reuses_its_picture_and_rebuilds_conflicting_audio_prompt(tmp_path):
+    manager, source, _projects, _assets, store_asset = _rig(tmp_path)
+    brief = ("One human figure sits above the water.\n\nShot 01 | 00:00–00:10 | The ledge\n\n"
+             "The Figure sits still.\n\n**Sound:** Faint moving water.")
+    production = manager.create({"source_project": source, "brief": brief, "language": "en"})
+    image = _image(store_asset, "figure", "black")
+    illustrated = _card("Ink-wash Figure", [image["id"]])
+    duplicate = _card("The Figure")
+    production["cards"]["characters"] = [illustrated, duplicate]
+    production["series_voice_style"] = "Slow private narration in a warm voice."
+    production = manager.save(production)
+    both_labels = [illustrated["name"], duplicate["name"]]
+    timeline = {"visible_start": both_labels, "visible_end": both_labels,
+                "enters": [], "exits": [], "offscreen": [], "mentioned_only": []}
+    planned = _planned_clip("The Figure sits on the ledge", [illustrated["name"]], timeline)
+    production = manager.apply_plan(production["id"], [planned], "local_ai")
+    segment, = production["segments"]
+    assert segment["cast_timeline"]["visible_start"] == [illustrated["name"]]
+    production = manager.materialise(production["id"], segment["id"])["production"]
+
+    # Restore the old planner's duplicate labels and speech style to exercise
+    # prompt migration independently of the storyboard hash.
+    segment, = production["segments"]
+    segment["cast_timeline"].update(visible_start=both_labels, visible_end=both_labels)
+    segment["video_prompt"] = "Use stable recurring voice identities.\n" + production["series_voice_style"]
+    segment["source_hash"] = segment_hash(segment)
+    production = manager.save(production)
+    segment, = production["segments"]
+    assert segment["status"] == "stale"
+    assert any("多个称呼" in reason for reason in segment["stale_reasons"])
+    assert any("朗读指导" in reason for reason in segment["stale_reasons"])
+    result = manager.materialise(production["id"], segment["id"])
+    project = result["project"]
+    strategy = project["production_link"]["reference_strategy"]
+    assert strategy["missing_visual_identity_names"] == []
+    assert strategy["image_asset_ids"] == [image["id"]]
+    assert [subject["name"] for subject in project["subjects"]] == [illustrated["name"]]
+    prompt = compile_project(project)["prompt"]
+    assert production["series_voice_style"] not in prompt
+    assert "Faint moving water." in prompt
+
+    multiple = dict(production, brief=brief.replace("One human figure sits", "Two human figures sit"))
+    assert character_aliases(multiple)[duplicate["id"]] == {"the figure"}
+
+
 def test_card_planning_batches_and_payload_stay_bounded_for_small_local_models(tmp_path):
     manager, source, _projects, _assets, _store_asset = _rig(tmp_path)
     production = manager.create({"source_project": source, "brief": ("A enters the observatory. " * 240)})
@@ -3829,6 +3909,30 @@ def test_identity_repair_marks_only_the_affected_saved_clip_stale(tmp_path):
     assert repaired_first["cast_timeline"]["visible_end"] == ["Hero"]
     assert repaired_first["status"] == "ready"
     assert repaired["segments"][1]["status"] == "ready"
+
+
+def test_voice_card_update_only_rebuilds_clips_with_spoken_cues(tmp_path):
+    manager, source, _projects, _assets, _store_asset = _rig(tmp_path)
+    production = manager.create({"source_project": source, "brief": "The bay is still.", "language": "en"})
+    narrator = _card("Narrator")
+    voice = _card("Narrator voice", character_card_id=narrator["id"])
+    production["cards"]["characters"] = [narrator]
+    production["cards"]["voices"] = [voice]
+    production = manager.save(production)
+    empty = {key: [] for key in ("visible_start", "visible_end", "enters", "exits", "offscreen", "mentioned_only")}
+    spoken = _planned_clip("Narrated bay", [], {**empty, "offscreen": ["Narrator"]})
+    spoken["dialogue"] = [{"speaker": "Narrator", "text": "Listen.", "language": "English", "voiceover": True}]
+    production = manager.apply_plan(production["id"], [
+        _planned_clip("Quiet bay", [], empty), spoken,
+    ], "local_ai")
+    for segment in list(production["segments"]):
+        production = manager.materialise(production["id"], segment["id"])["production"]
+
+    cards = copy.deepcopy(production["cards"])
+    cards["voices"][0]["description"] = "Adult female American English narrator."
+    cards["voices"][0]["language"] = "English"
+    updated = manager.update(production["id"], {"cards": cards, "series_voice_style": "One consistent female narrator."})
+    assert [segment["status"] for segment in updated["segments"]] == ["ready", "stale"]
 
 
 def test_voice_card_with_canonical_character_name_does_not_mark_clip_stale(tmp_path):

@@ -152,6 +152,17 @@ def _object_notes(shot, names):
 
 
 def _voice_and_dialogue(project, shots, names, speaker_ids, soundscape=""):
+    audible = list(dict.fromkeys(
+        line['speaker_id'] for shot in shots for line in shot.get('dialogue', [])
+        if line.get('speaker_id') in names and _text(line.get('text'))
+    ))
+    speech_lock = audible_speech_lock(shots, names, soundscape)
+    if not audible:
+        # Shared voice performance notes can inadvertently prompt speech even
+        # alongside a zero-speech lock. The lock itself preserves effects and
+        # explicitly authored wordless reactions.
+        return 'No scripted speech is assigned to this clip.\n\n' + speech_lock
+
     voice = project.get('narrative_voice')
     if not isinstance(voice, dict):
         voice = {}
@@ -161,12 +172,6 @@ def _voice_and_dialogue(project, shots, names, speaker_ids, soundscape=""):
     global_style = _brief_series_style(voice.get('series_style'))
     if global_style:
         lines.append(global_style)
-    audible = []
-    for shot in shots:
-        for line in shot.get('dialogue', []):
-            sid = line.get('speaker_id')
-            if sid in names and sid not in audible:
-                audible.append(sid)
     cards = voice.get('cards', []) if isinstance(voice.get('cards'), list) else []
     uncarded = {
         _text(value).casefold() for value in voice.get('uncarded_speakers', [])
@@ -190,13 +195,12 @@ def _voice_and_dialogue(project, shots, names, speaker_ids, soundscape=""):
                 'Keep the same timbre, pitch range, apparent age, accent, cadence and recording texture across clips. '
                 'Stable recurring voice identity key: production narrator ' + names[sid] + '. '
                 'Speak only the exact structured dialogue; never improvise, repeat or vocalise visual direction.')
-    if audible:
-        lines.append('Only ' + ', '.join(names[sid] for sid in audible) + ' speak' + ('s' if len(audible) == 1 else '')
-                     + ' in this clip. Other visible characters do not speak or make speech-like lip movements.')
+    lines.append('Only ' + ', '.join(names[sid] for sid in audible) + ' speak' + ('s' if len(audible) == 1 else '')
+                 + ' in this clip. Other visible characters do not speak or make speech-like lip movements.')
     for shot in shots:
         for line in shot.get('dialogue', []):
             sid = line.get('speaker_id')
-            if sid not in names:
+            if sid not in audible:
                 continue
             tag = _text(line.get('language')) or language
             words = _text(line.get('text'))
@@ -217,9 +221,7 @@ def _voice_and_dialogue(project, shots, names, speaker_ids, soundscape=""):
                          + (' Delivery: ' + _sentence(delivery) if delivery else ''))
             if line.get('voiceover') and sid in shot.get('visible_subject_ids', []):
                 lines.append(names[sid] + "'s visible lips remain closed during the voiceover.")
-    if not audible:
-        lines.append('No scripted speech is assigned to this clip.')
-    lines.append(audible_speech_lock(shots, names, soundscape))
+    lines.append(speech_lock)
     return '\n\n'.join(lines)
 
 
